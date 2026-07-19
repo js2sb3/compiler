@@ -1,0 +1,36 @@
+{
+  "name": "js2sb3",
+  "version": "0.1.0",
+  "description": "Compile a practical JavaScript subset into clean Scratch 3 (.sb3) projects",
+  "type": "module",
+  "bin": {
+    "js2sb3": "./bin/js2sb3.js"
+  },
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test",
+    "lint": "node scripts/check.js",
+    "check": "npm run lint && npm test",
+    "example": "node ./bin/js2sb3.js ./examples/demo.js -o ./dist/demo.sb3 --emit-ir ./dist/demo.ir.json --project-json ./dist/project.json"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "acorn": "^8.15.0",
+    "fflate": "^0.8.2"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "scratch-vm": "^5.0.300"
+  }
+}

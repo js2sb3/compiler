@@ -1,0 +1,6 @@
+node_modules/
+dist/
+coverage/
+*.sb3
+*.tmp
+.DS_Store
