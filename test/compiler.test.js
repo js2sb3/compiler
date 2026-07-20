@@ -76,8 +76,10 @@ test("official Scratch VM loads and runs class, inheritance, break and continue"
       twice() { return this.value * 2; }
     }
     const item = new Item(6);
+    const second = new Item(3);
     say(item.label());
     say(item.twice());
+    say(second.twice());
     say(item instanceof Item);
     say(item instanceof Base);
     for (let i = 0; i < 5; i++) {
@@ -88,13 +90,39 @@ test("official Scratch VM loads and runs class, inheritance, break and continue"
     say("after");
   `, {filename: "class.js"});
   const {output} = await runProject(result);
-  assert.deepEqual(output, ["item", "12", "1", "1", "0", "2", "after"]);
+  assert.deepEqual(output, ["item", "12", "6", "1", "1", "0", "2", "after"]);
 
   const definitions = Object.values(mainTarget(result).blocks)
     .filter(block => block?.opcode === "procedures_definition");
   assert.ok(definitions.length > 0);
   assert.ok(definitions.every(block => block.inputs.custom_block));
   assert.ok(result.ir.procedures.some(procedure => procedure.name.includes("for") && procedure.generated));
+  assert.deepEqual(result.ir.meta.staticObjectShapes, [
+    {id: 1, properties: ["name"], class: "Base"},
+    {id: 2, properties: ["name", "value"], class: "Item"}
+  ]);
+  assert.ok(result.ir.lists.some(list => list.name === "js_static_values"));
+  assert.ok(!result.ir.procedures.some(procedure => (
+    procedure.name.includes("obj_get") ||
+    procedure.name.includes("obj_set")
+  )));
+});
+
+test("class with dynamic property names uses the searchable object heap", async () => {
+  const result = await compileSource(`
+    class Dynamic {
+      constructor(key, value) { this[key] = value; }
+      read(key) { return this[key]; }
+    }
+    const object = new Dynamic("x", 9);
+    say(object.read("x"));
+  `, {filename: "dynamic-class.js"});
+  const {output} = await runProject(result);
+  assert.deepEqual(output, ["9"]);
+  assert.deepEqual(result.ir.meta.staticObjectShapes, []);
+  assert.ok(result.ir.procedures.some(procedure => procedure.name.includes("obj_get")));
+  assert.ok(result.ir.procedures.some(procedure => procedure.name.includes("obj_set")));
+  assert.ok(result.ir.lists.some(list => list.name === "js_heap_keys"));
 });
 
 test("Math helpers and radians conversion execute with JavaScript-like results", async () => {
@@ -120,6 +148,119 @@ test("Math helpers and radians conversion execute with JavaScript-like results",
   assert.deepEqual(output.slice(7), ["-5", "8", "-2", "0.6"]);
 });
 
+test("optimizer preserves a value read by the following self-assignment", async () => {
+  const result = await compileSource(`
+    function clampByte(value) {
+      value = Math.floor(value + 0.5);
+      if (value < 0) return 0;
+      if (value > 255) return 255;
+      return value;
+    }
+    const buffer = [];
+    buffer.length = 3;
+    buffer[0] = clampByte(9);
+    buffer[1] = clampByte(13);
+    buffer[2] = clampByte(24);
+    say(buffer[0]);
+    say(buffer[1]);
+    say(buffer[2]);
+  `, {filename: "self-assignment.js"});
+  const {output} = await runProject(result);
+  assert.deepEqual(output, ["9", "13", "24"]);
+});
+
+test("canonical charAt string-length loops use Scratch's length reporter", async () => {
+  const result = await compileSource(`
+    function stringLength(text) {
+      let length = 0;
+      while (text.charAt(length) !== "") {
+        length = length + 1;
+      }
+      return length;
+    }
+    say(stringLength("rasterizer"));
+    say(stringLength(""));
+  `, {filename: "string-length-intrinsic.js"});
+  const {output} = await runProject(result);
+  assert.deepEqual(output, ["10", "0"]);
+
+  const blocks = Object.values(mainTarget(result).blocks);
+  assert.ok(blocks.some(block => block?.opcode === "operator_length"));
+  assert.ok(!blocks.some(block => (
+    block?.opcode === "procedures_call" &&
+    block.mutation?.proccode.startsWith("stringLength ")
+  )));
+});
+
+test("strict string equality preserves zeroes in whitespace tokenization", async () => {
+  const result = await compileSource(`
+    function appendArray(array, value) {
+      const index = array.length;
+      array[index] = value;
+      array.length = index + 1;
+    }
+    function stringLength(text) {
+      let length = 0;
+      while (text.charAt(length) !== "") {
+        length = length + 1;
+      }
+      return length;
+    }
+    function textSlice(text, start, end) {
+      let result = "";
+      let i = start;
+      while (i < end) {
+        result = \`\${result}\${text.charAt(i)}\`;
+        i = i + 1;
+      }
+      return result;
+    }
+    function isWhitespaceCharacter(character) {
+      return character === " " || character === "\\t" ||
+        character === "\\n" || character === "\\r";
+    }
+    function tokenizeWhitespace(text) {
+      const tokens = [];
+      let start = -1;
+      let i = 0;
+      let character = "";
+      const length = stringLength(text);
+      while (i <= length) {
+        character = i === length ? " " : text.charAt(i);
+        if (isWhitespaceCharacter(character)) {
+          if (start >= 0) {
+            appendArray(tokens, textSlice(text, start, i));
+            start = -1;
+          }
+        } else if (start < 0) {
+          start = i;
+        }
+        i = i + 1;
+      }
+      return tokens;
+    }
+
+    say("0" === " ");
+    say("0" !== " ");
+    say("0" === 0);
+    const tokens = tokenizeWhitespace(
+      "v 0.500000 0.093750 0.687500 v -0.437500"
+    );
+    say(tokens.length);
+    let i = 0;
+    while (i < tokens.length) {
+      say(tokens[i]);
+      i = i + 1;
+    }
+  `, {filename: "strict-string-tokenizer.js"});
+  const {output} = await runProject(result);
+  assert.deepEqual(output, [
+    "false", "true", "false", "6",
+    "v", "0.500000", "0.093750", "0.687500",
+    "v", "-0.437500"
+  ]);
+});
+
 test("JavaScript index 0 maps correctly to Scratch list/string index 1", async () => {
   const result = await compileSource(`
     const text = "abc";
@@ -138,7 +279,195 @@ test("JavaScript index 0 maps correctly to Scratch list/string index 1", async (
   const blocks = Object.values(mainTarget(result).blocks);
   assert.ok(blocks.some(block => block?.opcode === "operator_letter_of"));
   assert.ok(blocks.some(block => block?.opcode === "data_itemoflist"));
-  assert.ok(blocks.some(block => block?.opcode === "data_deleteoflist"));
+  assert.ok(blocks.some(block => block?.opcode === "data_replaceitemoflist"));
+  assert.ok(!result.ir.procedures.some(procedure => (
+    procedure.name.includes("obj_get") ||
+    procedure.name.includes("obj_set")
+  )));
+});
+
+test("arrays use indexed storage through function boundaries and capacity growth", async () => {
+  const result = await compileSource(`
+    function append(values, value) {
+      const index = values.length;
+      values[index] = value;
+      values.length = index + 1;
+      return index;
+    }
+    const values = [];
+    append(values, 1);
+    append(values, 2);
+    append(values, 3);
+    values[1] += 10;
+    say(values.length);
+    say(values[0]);
+    say(values[1]);
+    say(values[2]);
+  `, {filename: "array-storage.js"});
+  const {output} = await runProject(result);
+  assert.deepEqual(output, ["3", "1", "12", "3"]);
+
+  assert.ok(result.ir.lists.some(list => list.name === "js_array_values"));
+  assert.ok(result.ir.procedures.some(procedure => procedure.name.includes("array_set")));
+  assert.ok(!result.ir.lists.some(list => list.name === "js_heap_keys"));
+  assert.ok(!result.ir.procedures.some(procedure => (
+    procedure.name.includes("obj_get") ||
+    procedure.name.includes("obj_set")
+  )));
+});
+
+test("indexed assignments grow arrays passed through function boundaries", async () => {
+  const result = await compileSource(`
+    function interpolateProjected(a, b, t) {
+      const result = [];
+      let i = 0;
+      while (i < 3) {
+        result[i] = a[i] + (b[i] - a[i]) * t;
+        i = i + 1;
+      }
+      return result;
+    }
+    function drawScanline(left, right) {
+      say(left.length);
+      say(left[0]);
+      say(right[2]);
+    }
+    drawScanline(
+      interpolateProjected([2, 4, 6], [4, 8, 10], 0.5),
+      interpolateProjected([10, 20, 30], [14, 24, 34], 0.5)
+    );
+  `, {filename: "scanline-array-growth.js"});
+  const {output} = await runProject(result);
+  assert.deepEqual(output, ["3", "3", "32"]);
+});
+
+test("green flag resets internal array storage before each run", async () => {
+  const result = await compileSource(`
+    const values = [];
+    values[0] = 42;
+    say(values.length);
+    say(values[0]);
+  `, {filename: "array-restart.js"});
+  const vm = new ScratchVM();
+  await vm.loadProject(result.sb3);
+  const output = [];
+  vm.runtime.on("SAY", (_target, _type, text) => output.push(String(text)));
+  const runOnce = async () => {
+    vm.greenFlag();
+    await new Promise(resolve => {
+      const timeout = setTimeout(resolve, 1000);
+      vm.runtime.once("PROJECT_RUN_STOP", () => {
+        clearTimeout(timeout);
+        resolve();
+      });
+    });
+  };
+  vm.start();
+  await runOnce();
+  const target = vm.runtime.targets.find(item => !item.isStage);
+  const lengths = Object.values(target.variables).find(variable => (
+    variable.name === "js_array_lengths"
+  ));
+  const firstLengths = [...lengths.value];
+  await runOnce();
+  assert.deepEqual(output, ["1", "42", "1", "42"]);
+  assert.deepEqual(lengths.value, firstLengths);
+
+  vm.stopAll();
+  clearInterval(vm.runtime._steppingInterval);
+  vm.runtime._steppingInterval = null;
+});
+
+test("returned fixed-shape objects keep numeric slots with computed fallback keys", async () => {
+  const result = await compileSource(`
+    function createTable() {
+      return {red: [], blue: []};
+    }
+    function store(table, key, value) {
+      table[key][0] = value;
+      table[key].length = 1;
+    }
+    const table = createTable();
+    store(table, "red", 12);
+    store(table, "blue", 34);
+    say(table.red[0]);
+    say(table.blue[0]);
+  `, {filename: "returned-static-object.js"});
+  const {output} = await runProject(result);
+  assert.deepEqual(output, ["12", "34"]);
+
+  assert.deepEqual(result.ir.meta.staticObjectShapes, [{
+    id: 1,
+    properties: ["red", "blue"]
+  }]);
+  assert.ok(result.ir.procedures.some(procedure => (
+    procedure.name.includes("static_obj_get")
+  )));
+  assert.ok(!result.ir.procedures.some(procedure => (
+    procedure.name === "js_obj_get" ||
+    procedure.name === "js_obj_set"
+  )));
+});
+
+test("static object properties compile to direct numeric slots", async () => {
+  const result = await compileSource(`
+    const object = {x: 1, y: 2};
+    object.x += 4;
+    object.y++;
+    object.z = object.x + object.y;
+    say(++object.y);
+    say(object.x);
+    say(object.y);
+    say(object.z);
+    delete object.x;
+    say(object.x);
+  `, {filename: "static-object.js"});
+  const {output} = await runProject(result);
+  assert.deepEqual(output, ["4", "5", "4", "8", ""]);
+
+  assert.deepEqual(result.ir.meta.staticObjectShapes, [{
+    id: 1,
+    properties: ["x", "y", "z"]
+  }]);
+  assert.ok(result.ir.lists.some(list => list.name === "js_static_values"));
+  assert.ok(!result.ir.lists.some(list => list.name === "js_heap_keys"));
+  assert.ok(!result.ir.procedures.some(procedure => (
+    procedure.name.includes("obj_get") ||
+    procedure.name.includes("obj_set") ||
+    procedure.name.includes("obj_delete")
+  )));
+  const blocks = Object.values(mainTarget(result).blocks);
+  assert.ok(blocks.some(block => block?.opcode === "data_itemoflist"));
+  assert.ok(blocks.some(block => block?.opcode === "data_replaceitemoflist"));
+  const emittedPropertyNames = [];
+  const collectPropertyNames = value => {
+    if (["x", "y", "z"].includes(value)) {
+      emittedPropertyNames.push(value);
+    } else if (Array.isArray(value)) {
+      value.forEach(collectPropertyNames);
+    } else if (value && typeof value === "object") {
+      Object.values(value).forEach(collectPropertyNames);
+    }
+  };
+  collectPropertyNames(result.project);
+  assert.deepEqual(emittedPropertyNames, []);
+});
+
+test("dynamic property names fall back to the searchable object heap", async () => {
+  const result = await compileSource(`
+    const key = "x";
+    const object = {x: 1};
+    say(object[key]);
+    object[key] = 7;
+    say(object.x);
+  `, {filename: "dynamic-object.js"});
+  const {output} = await runProject(result);
+  assert.deepEqual(output, ["1", "7"]);
+
+  assert.deepEqual(result.ir.meta.staticObjectShapes, []);
+  assert.ok(result.ir.lists.some(list => list.name === "js_heap_keys"));
+  assert.ok(result.ir.procedures.some(procedure => procedure.name.includes("obj_get")));
+  assert.ok(result.ir.procedures.some(procedure => procedure.name.includes("obj_set")));
 });
 
 test("delete, with, try/catch, void and async/await lower to runtime helpers", async () => {

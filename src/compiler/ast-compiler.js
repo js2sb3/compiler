@@ -22,8 +22,7 @@ const BINARY_OPS = {
   "%": ["operator_mod", "NUM1", "NUM2"],
   ">": ["operator_gt", "OPERAND1", "OPERAND2"],
   "<": ["operator_lt", "OPERAND1", "OPERAND2"],
-  "==": ["operator_equals", "OPERAND1", "OPERAND2"],
-  "===": ["operator_equals", "OPERAND1", "OPERAND2"]
+  "==": ["operator_equals", "OPERAND1", "OPERAND2"]
 };
 
 const assignmentOperator = operator => operator.slice(0, -1);
@@ -80,6 +79,65 @@ const propertyName = node => {
   return null;
 };
 
+const objectPropertyName = property => {
+  if (
+    !property ||
+    property.type === "SpreadElement" ||
+    property.kind !== "init" ||
+    property.method
+  ) return null;
+  if (property.computed) {
+    if (property.key?.type !== "Literal" || property.key.value === null) return null;
+    if (!["string", "number", "boolean"].includes(typeof property.key.value)) return null;
+    return String(property.key.value);
+  }
+  if (property.key?.type === "Identifier") return property.key.name;
+  if (property.key?.type === "Literal") return String(property.key.value);
+  return null;
+};
+
+const astChildren = node => {
+  const children = [];
+  for (const [key, value] of Object.entries(node ?? {})) {
+    if (key === "loc" || key === "start" || key === "end") continue;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item?.type) children.push(item);
+      }
+    } else if (value?.type) {
+      children.push(value);
+    }
+  }
+  return children;
+};
+
+const isNonReferenceIdentifier = (node, parent) => {
+  if (!parent) return false;
+  if (
+    parent.type === "MemberExpression" &&
+    parent.property === node &&
+    !parent.computed
+  ) return true;
+  if (
+    (parent.type === "Property" ||
+      parent.type === "MethodDefinition" ||
+      parent.type === "PropertyDefinition" ||
+      parent.type === "FieldDefinition") &&
+    parent.key === node &&
+    !parent.computed &&
+    !parent.shorthand
+  ) return true;
+  if (
+    (parent.type === "LabeledStatement" ||
+      parent.type === "BreakStatement" ||
+      parent.type === "ContinueStatement") &&
+    parent.label === node
+  ) return true;
+  if (parent.type === "ExportSpecifier" && parent.exported === node) return true;
+  if (parent.type === "ImportSpecifier" && parent.imported === node) return true;
+  return false;
+};
+
 const staticExpressionType = node => {
   if (!node) return null;
   if (node.type === "Literal") return typeof node.value;
@@ -87,6 +145,92 @@ const staticExpressionType = node => {
   if (node.type === "ArrayExpression") return "array";
   if (node.type === "ObjectExpression" || node.type === "NewExpression") return "object";
   return null;
+};
+
+const isDefinitelyNumericIndex = node => {
+  if (!node) return false;
+  if (node.type === "Literal") return typeof node.value === "number";
+  if (
+    node.type === "UnaryExpression" &&
+    (node.operator === "+" || node.operator === "-")
+  ) return isDefinitelyNumericIndex(node.argument);
+  if (
+    node.type === "BinaryExpression" &&
+    ["+", "-", "*", "/", "%", "**"].includes(node.operator)
+  ) {
+    return (
+      isDefinitelyNumericIndex(node.left) ||
+      isDefinitelyNumericIndex(node.right)
+    );
+  }
+  return false;
+};
+
+const intrinsicFunction = node => {
+  if (
+    node?.params?.length !== 1 ||
+    node.params[0].type !== "Identifier" ||
+    node.body?.type !== "BlockStatement" ||
+    node.body.body.length !== 3
+  ) return null;
+  const [declaration, loop, returned] = node.body.body;
+  if (
+    declaration.type !== "VariableDeclaration" ||
+    declaration.declarations.length !== 1
+  ) return null;
+  const declarator = declaration.declarations[0];
+  if (
+    declarator.id?.type !== "Identifier" ||
+    declarator.init?.type !== "Literal" ||
+    Number(declarator.init.value) !== 0
+  ) return null;
+  const textName = node.params[0].name;
+  const lengthName = declarator.id.name;
+  const test = loop.type === "WhileStatement" ? loop.test : null;
+  const charAt = test?.type === "BinaryExpression" &&
+    (test.operator === "!==" || test.operator === "!=") &&
+    test.left?.type === "CallExpression" &&
+    test.left.callee?.type === "MemberExpression" &&
+    !test.left.callee.computed &&
+    test.left.callee.object?.type === "Identifier" &&
+    test.left.callee.object.name === textName &&
+    test.left.callee.property?.type === "Identifier" &&
+    test.left.callee.property.name === "charAt" &&
+    test.left.arguments?.length === 1 &&
+    test.left.arguments[0].type === "Identifier" &&
+    test.left.arguments[0].name === lengthName &&
+    test.right?.type === "Literal" &&
+    test.right.value === "";
+  const loopStatement = loop?.body?.type === "BlockStatement" &&
+    loop.body.body.length === 1
+    ? loop.body.body[0]
+    : null;
+  const increment = loopStatement?.type === "ExpressionStatement"
+    ? loopStatement.expression
+    : null;
+  const incrementsLength = (
+    increment?.type === "UpdateExpression" &&
+    increment.operator === "++" &&
+    increment.argument?.type === "Identifier" &&
+    increment.argument.name === lengthName
+  ) || (
+    increment?.type === "AssignmentExpression" &&
+    increment.operator === "=" &&
+    increment.left?.type === "Identifier" &&
+    increment.left.name === lengthName &&
+    increment.right?.type === "BinaryExpression" &&
+    increment.right.operator === "+" &&
+    increment.right.left?.type === "Identifier" &&
+    increment.right.left.name === lengthName &&
+    increment.right.right?.type === "Literal" &&
+    Number(increment.right.right.value) === 1
+  );
+  const returnsLength = (
+    returned.type === "ReturnStatement" &&
+    returned.argument?.type === "Identifier" &&
+    returned.argument.name === lengthName
+  );
+  return charAt && incrementsLength && returnsLength ? "string_length" : null;
 };
 
 export class JavaScriptToIRCompiler {
@@ -99,6 +243,9 @@ export class JavaScriptToIRCompiler {
     this.moduleScopes = new Map();
     this.moduleExports = new Map();
     this.nodeBindings = new WeakMap();
+    this.staticObjectShapes = new WeakMap();
+    this.staticClassInstances = new WeakMap();
+    this.staticShapes = [];
     this.functionJobs = [];
     this.classJobs = [];
     this.classes = new Map();
@@ -118,11 +265,17 @@ export class JavaScriptToIRCompiler {
     this.linkExports();
     this.linkImports();
     this.resolveClassInheritance();
+    this.discoverStaticObjects();
+    this.discoverStaticFunctionValues();
+    this.discoverStaticClasses();
+    this.runtime.setStaticShapes(this.staticShapes);
+    if (this.usesCanvas2D()) {
+      this.runtime.configureCanvas2DStorage();
+    }
     this.compileFunctionJobs();
     this.compileClassJobs();
 
     const topLevelBody = [];
-    if (this.classes.size) topLevelBody.push(...this.emitClassTableInitialization());
     for (const moduleRecord of this.graph.modules) {
       this.currentModule = moduleRecord;
       const scope = this.moduleScopes.get(moduleRecord);
@@ -130,15 +283,56 @@ export class JavaScriptToIRCompiler {
       topLevelBody.push(...this.compileModuleBody(moduleRecord, context));
     }
     this.finalizeDispatchers();
-    this.ir.eventScript(topLevelBody);
+    const classInitialization = this.runtime.helpers.has("instanceof")
+      ? this.emitClassTableInitialization()
+      : [];
+    const runtimeReset = this.runtime.resetState();
+    this.ir.eventScript([
+      ...runtimeReset,
+      ...classInitialization,
+      ...topLevelBody
+    ]);
     this.ir.classes = [...this.classes.values()].map(info => ({
       name: info.name,
       parent: info.parent?.name ?? "",
       methods: [...info.methods.keys()]
     }));
     this.ir.meta.modules = this.graph.modules.map(module => module.path);
+    this.ir.meta.staticObjectShapes = this.staticShapes.map(shape => ({
+      id: shape.id,
+      properties: shape.properties,
+      ...(shape.classInfo ? {class: shape.classInfo.name} : {})
+    }));
     this.diagnostics.throwIfErrors();
     return {ir: this.ir, diagnostics: this.diagnostics.items};
+  }
+
+  usesCanvas2D() {
+    let found = false;
+    const visit = node => {
+      if (found || !node?.type) return;
+      if (node.type === "CallExpression") {
+        if (
+          node.callee.type === "Identifier" &&
+          (node.callee.name === "canvas2d" || node.callee.name === "renderCanvas2D")
+        ) {
+          found = true;
+          return;
+        }
+        if (
+          node.callee.type === "MemberExpression" &&
+          node.callee.object.type === "Identifier" &&
+          (node.callee.object.name === "canvas2d" || node.callee.object.name === "Canvas2D") &&
+          (propertyName(node.callee) === "render" || propertyName(node.callee) === "draw")
+        ) {
+          found = true;
+          return;
+        }
+      }
+      for (const child of astChildren(node)) visit(child);
+    };
+    for (const moduleRecord of this.graph.modules) visit(moduleRecord.ast);
+    return found;
   }
 
   countDeclarations() {
@@ -301,7 +495,15 @@ export class JavaScriptToIRCompiler {
         returnVariable
       }
     );
-    const binding = {type: "function", name, procedure, returnVariable, node, module: moduleRecord};
+    const binding = {
+      type: "function",
+      name,
+      procedure,
+      returnVariable,
+      node,
+      module: moduleRecord,
+      intrinsic: intrinsicFunction(node)
+    };
     scope.define(name, binding);
     this.nodeBindings.set(node, binding);
     this.functionJobs.push({binding, node, parentScope: scope, module: moduleRecord});
@@ -320,7 +522,8 @@ export class JavaScriptToIRCompiler {
       scope,
       parent: null,
       methods: new Map(),
-      fields: []
+      fields: [],
+      staticObjectShape: null
     };
     const binding = {type: "class", name, classInfo: info, module: moduleRecord};
     scope.define(name, binding);
@@ -526,6 +729,806 @@ export class JavaScriptToIRCompiler {
     }
   }
 
+  discoverStaticObjects() {
+    for (const moduleRecord of this.graph.modules) {
+      const parents = new WeakMap();
+      const candidates = [];
+      const visit = (node, parent = null) => {
+        if (!node?.type) return;
+        if (parent) parents.set(node, parent);
+        if (
+          node.type === "VariableDeclarator" &&
+          node.id?.type === "Identifier" &&
+          node.init?.type === "ObjectExpression"
+        ) {
+          candidates.push(node);
+        }
+        for (const child of astChildren(node)) visit(child, node);
+      };
+      visit(moduleRecord.ast);
+      for (const declaration of candidates) {
+        const shape = this.analyzeStaticObject(declaration, moduleRecord.ast, parents);
+        if (!shape) continue;
+        for (const property of declaration.init.properties) {
+          const type = staticExpressionType(property.value);
+          if (type) shape.propertyTypes.set(objectPropertyName(property), type);
+        }
+        this.staticObjectShapes.set(declaration.init, shape);
+        const binding = this.nodeBindings.get(declaration);
+        if (binding?.type === "variable") binding.staticObjectShape = shape;
+      }
+    }
+  }
+
+  createStaticShape(properties) {
+    const id = this.staticShapes.length + 1;
+    const shape = {
+      id,
+      properties,
+      slots: new Map(properties.map((name, index) => [name, index + 1])),
+      propertyTypes: new Map()
+    };
+    this.staticShapes.push(shape);
+    return shape;
+  }
+
+  discoverStaticFunctionValues() {
+    for (const job of this.functionJobs) {
+      const {binding, node} = job;
+      const parameterNames = new Set(
+        (node.params ?? []).map(param => (
+          param.type === "AssignmentPattern" ? param.left : param
+        )).filter(param => param.type === "Identifier").map(param => param.name)
+      );
+      const arrayEvidence = new Set();
+      const incompatible = new Set();
+      const visitParameters = (current, parent = null) => {
+        if (!current?.type) return;
+        if (current !== node && isFunctionNode(current)) return;
+        if (
+          current.type === "Identifier" &&
+          parameterNames.has(current.name) &&
+          !isNonReferenceIdentifier(current, parent)
+        ) {
+          if (parent?.type === "MemberExpression" && parent.object === current) {
+            const name = propertyName(parent);
+            if (
+              name === "length" ||
+              (parent.computed && isDefinitelyNumericIndex(parent.property))
+            ) {
+              arrayEvidence.add(current.name);
+            } else if (!parent.computed) {
+              incompatible.add(current.name);
+            }
+          }
+        }
+        for (const child of astChildren(current)) visitParameters(child, current);
+      };
+      visitParameters(node.body);
+      binding.parameterStaticTypes = (node.params ?? []).map(param => {
+        const target = param.type === "AssignmentPattern" ? param.left : param;
+        return (
+          target.type === "Identifier" &&
+          arrayEvidence.has(target.name) &&
+          !incompatible.has(target.name)
+        ) ? "array" : null;
+      });
+    }
+
+    for (const job of this.functionJobs) {
+      const {binding, node} = job;
+      const returns = [];
+      const localArrayNames = new Set();
+      (node.params ?? []).forEach((param, index) => {
+        const target = param.type === "AssignmentPattern" ? param.left : param;
+        if (target.type === "Identifier" && binding.parameterStaticTypes[index] === "array") {
+          localArrayNames.add(target.name);
+        }
+      });
+      const inspect = current => {
+        if (!current?.type) return;
+        if (current !== node && isFunctionNode(current)) return;
+        if (current.type === "VariableDeclarator" && current.id?.type === "Identifier") {
+          if (current.init?.type === "ArrayExpression") localArrayNames.add(current.id.name);
+        }
+        if (current.type === "ReturnStatement") returns.push(current.argument);
+        for (const child of astChildren(current)) inspect(child);
+      };
+      inspect(node.body);
+
+      const objectReturns = returns.filter(Boolean);
+      if (
+        objectReturns.length > 0 &&
+        objectReturns.every(value => value.type === "ObjectExpression")
+      ) {
+        const propertyLists = objectReturns.map(value => (
+          value.properties.map(objectPropertyName)
+        ));
+        const properties = propertyLists[0];
+        const sameShape = (
+          properties.every(name => name !== null) &&
+          propertyLists.every(names => (
+            names.length === properties.length &&
+            names.every((name, index) => name === properties[index])
+          ))
+        );
+        if (sameShape) {
+          const shape = this.createStaticShape(properties);
+          for (const value of objectReturns) {
+            this.staticObjectShapes.set(value, shape);
+            for (const property of value.properties) {
+              const name = objectPropertyName(property);
+              const type = staticExpressionType(property.value) ??
+                (
+                  property.value?.type === "Identifier" &&
+                  localArrayNames.has(property.value.name)
+                    ? "array"
+                    : null
+                );
+              if (type) shape.propertyTypes.set(name, type);
+            }
+          }
+          binding.returnStaticObjectShape = shape;
+          binding.returnStaticType = "object";
+        }
+      }
+
+      if (
+        returns.length > 0 &&
+        returns.every(value => (
+          value?.type === "ArrayExpression" ||
+          (value?.type === "Identifier" && localArrayNames.has(value.name))
+        ))
+      ) {
+        binding.returnStaticType = "array";
+      }
+    }
+
+    for (const {binding, node} of this.functionJobs) {
+      binding.parameterStaticObjectShapes = (node.params ?? []).map(() => null);
+      (node.params ?? []).forEach((param, index) => {
+        if (binding.parameterStaticTypes[index] === "array") return;
+        const target = param.type === "AssignmentPattern" ? param.left : param;
+        if (target.type !== "Identifier") return;
+        const usedProperties = new Set();
+        let incompatible = false;
+        const inspect = (current, parent = null) => {
+          if (!current?.type || incompatible) return;
+          if (current !== node && isFunctionNode(current)) return;
+          if (
+            current.type === "Identifier" &&
+            current.name === target.name &&
+            !isNonReferenceIdentifier(current, parent)
+          ) {
+            if (parent?.type === "MemberExpression" && parent.object === current) {
+              const name = propertyName(parent);
+              if (name === null) {
+                incompatible = true;
+                return;
+              }
+              if (name !== "length") usedProperties.add(name);
+            }
+          }
+          for (const child of astChildren(current)) inspect(child, current);
+        };
+        inspect(node.body);
+        if (incompatible || usedProperties.size === 0) return;
+        const candidates = this.staticShapes.filter(shape => (
+          [...usedProperties].every(name => shape.slots.has(name))
+        ));
+        if (candidates.length === 1) {
+          binding.parameterStaticObjectShapes[index] = candidates[0];
+        }
+      });
+
+      const localNames = new Set();
+      const localProperties = new Map();
+      const localArrayEvidence = new Set();
+      const localArrayIncompatible = new Set();
+      const collectLocals = current => {
+        if (!current?.type) return;
+        if (current !== node && isFunctionNode(current)) return;
+        if (current.type === "VariableDeclarator" && current.id?.type === "Identifier") {
+          localNames.add(current.id.name);
+          localProperties.set(current.id.name, new Set());
+        }
+        for (const child of astChildren(current)) collectLocals(child);
+      };
+      collectLocals(node.body);
+      const collectLocalUses = (current, parent = null) => {
+        if (!current?.type) return;
+        if (current !== node && isFunctionNode(current)) return;
+        if (
+          current.type === "Identifier" &&
+          localNames.has(current.name) &&
+          parent?.type === "MemberExpression" &&
+          parent.object === current
+        ) {
+          const name = propertyName(parent);
+          if (
+            name === "length" ||
+            (parent.computed && isDefinitelyNumericIndex(parent.property))
+          ) {
+            localArrayEvidence.add(current.name);
+          } else if (!parent.computed && name !== null) {
+            localArrayIncompatible.add(current.name);
+            localProperties.get(current.name).add(name);
+          }
+        }
+        for (const child of astChildren(current)) collectLocalUses(child, current);
+      };
+      collectLocalUses(node.body);
+      binding.localStaticObjectShapes = new Map();
+      binding.localStaticTypes = new Map();
+      binding.localStaticArrayElementTypes = new Map();
+      for (const name of localArrayEvidence) {
+        if (!localArrayIncompatible.has(name)) {
+          binding.localStaticTypes.set(name, "array");
+        }
+      }
+      const collectNestedArrayUses = current => {
+        if (!current?.type) return;
+        if (current !== node && isFunctionNode(current)) return;
+        if (
+          current.type === "MemberExpression" &&
+          current.computed &&
+          current.object?.type === "MemberExpression" &&
+          current.object.computed &&
+          current.object.object?.type === "Identifier" &&
+          localNames.has(current.object.object.name)
+        ) {
+          binding.localStaticArrayElementTypes.set(
+            current.object.object.name,
+            "array"
+          );
+        }
+        for (const child of astChildren(current)) collectNestedArrayUses(child);
+      };
+      collectNestedArrayUses(node.body);
+      for (const [name, properties] of localProperties) {
+        if (properties.size === 0) continue;
+        const candidates = this.staticShapes.filter(shape => (
+          [...properties].every(property => shape.slots.has(property))
+        ));
+        if (candidates.length === 1) {
+          binding.localStaticObjectShapes.set(name, candidates[0]);
+        }
+      }
+    }
+
+    for (const moduleRecord of this.graph.modules) {
+      const scope = this.moduleScopes.get(moduleRecord);
+      for (const original of moduleRecord.ast.body) {
+        const statement = original.declaration ?? original;
+        if (statement.type !== "VariableDeclaration") continue;
+        for (const declaration of statement.declarations) {
+          if (
+            declaration.id?.type !== "Identifier" ||
+            declaration.init?.type !== "CallExpression" ||
+            declaration.init.callee.type !== "Identifier"
+          ) continue;
+          const variable = this.nodeBindings.get(declaration);
+          const target = scope.lookup(declaration.init.callee.name);
+          if (variable?.type !== "variable" || target?.type !== "function") continue;
+          variable.staticType = target.returnStaticType ?? variable.staticType;
+          variable.staticObjectShape =
+            target.returnStaticObjectShape ??
+            variable.staticObjectShape;
+        }
+      }
+    }
+
+    const valueInfoKey = info => {
+      if (!info) return "";
+      if (info.staticObjectShape) return `shape:${info.staticObjectShape.id}`;
+      return info.staticType ?? "";
+    };
+    const valueInfo = (expression, environment, scope) => {
+      if (!expression) return null;
+      if (expression.type === "ArrayExpression") return {staticType: "array"};
+      if (expression.type === "ObjectExpression") {
+        const shape = this.staticObjectShapes.get(expression);
+        return shape ? {staticType: "object", staticObjectShape: shape} : {staticType: "object"};
+      }
+      if (expression.type === "Identifier") {
+        const local = environment.get(expression.name);
+        if (local) return local;
+        const resolved = scope.lookup(expression.name);
+        if (resolved?.type === "variable") {
+          return {
+            staticType: resolved.staticType ?? null,
+            staticObjectShape: resolved.staticObjectShape ?? null
+          };
+        }
+        return null;
+      }
+      if (
+        expression.type === "CallExpression" &&
+        expression.callee.type === "Identifier"
+      ) {
+        const target = scope.lookup(expression.callee.name);
+        if (target?.type === "function") {
+          return {
+            staticType: target.returnStaticType ?? null,
+            staticObjectShape: target.returnStaticObjectShape ?? null
+          };
+        }
+      }
+      if (expression.type === "MemberExpression") {
+        const object = valueInfo(expression.object, environment, scope);
+        const name = propertyName(expression);
+        if (object?.staticObjectShape && name !== null) {
+          const type = object.staticObjectShape.propertyTypes?.get(name) ?? null;
+          return type ? {staticType: type} : null;
+        }
+      }
+      const type = staticExpressionType(expression);
+      return type ? {staticType: type} : null;
+    };
+    const assignParameterInfo = (target, index, info) => {
+      if (!info || !valueInfoKey(info) || target.parameterDynamic?.[index]) return false;
+      const previous = {
+        staticType: target.parameterStaticTypes?.[index] ?? null,
+        staticObjectShape: target.parameterStaticObjectShapes?.[index] ?? null
+      };
+      if (!valueInfoKey(previous)) {
+        target.parameterStaticTypes[index] = info.staticType ?? null;
+        target.parameterStaticObjectShapes[index] = info.staticObjectShape ?? null;
+        return true;
+      }
+      if (valueInfoKey(previous) === valueInfoKey(info)) return false;
+      target.parameterDynamic ??= [];
+      target.parameterDynamic[index] = true;
+      target.parameterStaticTypes[index] = null;
+      target.parameterStaticObjectShapes[index] = null;
+      return true;
+    };
+
+    for (let iteration = 0; iteration < this.functionJobs.length + 2; iteration += 1) {
+      let propagated = false;
+      for (const {binding, node, parentScope} of this.functionJobs) {
+        const environment = new Map();
+        (node.params ?? []).forEach((param, index) => {
+          const target = param.type === "AssignmentPattern" ? param.left : param;
+          if (target.type !== "Identifier") return;
+          const info = {
+            staticType: binding.parameterStaticTypes[index] ?? null,
+            staticObjectShape: binding.parameterStaticObjectShapes[index] ?? null
+          };
+          if (valueInfoKey(info)) environment.set(target.name, info);
+        });
+        for (const [name, shape] of binding.localStaticObjectShapes ?? []) {
+          environment.set(name, {staticType: "object", staticObjectShape: shape});
+        }
+        const inspect = current => {
+          if (!current?.type) return;
+          if (current !== node && isFunctionNode(current)) return;
+          if (current.type === "VariableDeclarator" && current.id?.type === "Identifier") {
+            const info = valueInfo(current.init, environment, parentScope);
+            if (valueInfoKey(info)) environment.set(current.id.name, info);
+          } else if (
+            current.type === "AssignmentExpression" &&
+            current.operator === "=" &&
+            current.left.type === "Identifier"
+          ) {
+            const info = valueInfo(current.right, environment, parentScope);
+            if (valueInfoKey(info)) environment.set(current.left.name, info);
+          } else if (
+            current.type === "CallExpression" &&
+            current.callee.type === "Identifier"
+          ) {
+            const target = parentScope.lookup(current.callee.name);
+            if (target?.type === "function") {
+              current.arguments.forEach((argument, index) => {
+                if (argument.type === "SpreadElement") return;
+                propagated = assignParameterInfo(
+                  target,
+                  index,
+                  valueInfo(argument, environment, parentScope)
+                ) || propagated;
+              });
+            }
+          }
+          for (const child of astChildren(current)) inspect(child);
+        };
+        inspect(node.body);
+      }
+
+      for (const moduleRecord of this.graph.modules) {
+        const scope = this.moduleScopes.get(moduleRecord);
+        const environment = new Map();
+        const inspect = current => {
+          if (!current?.type || isFunctionNode(current)) return;
+          if (current.type === "VariableDeclarator" && current.id?.type === "Identifier") {
+            const info = valueInfo(current.init, environment, scope);
+            if (valueInfoKey(info)) environment.set(current.id.name, info);
+          } else if (
+            current.type === "CallExpression" &&
+            current.callee.type === "Identifier"
+          ) {
+            const target = scope.lookup(current.callee.name);
+            if (target?.type === "function") {
+              current.arguments.forEach((argument, index) => {
+                if (argument.type === "SpreadElement") return;
+                propagated = assignParameterInfo(
+                  target,
+                  index,
+                  valueInfo(argument, environment, scope)
+                ) || propagated;
+              });
+            }
+          }
+          for (const child of astChildren(current)) inspect(child);
+        };
+        for (const statement of moduleRecord.ast.body) inspect(statement);
+      }
+      if (!propagated) break;
+    }
+
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const {binding, node, parentScope} of this.functionJobs) {
+        if (binding.returnStaticType) continue;
+        const localArrays = new Set();
+        (node.params ?? []).forEach((param, index) => {
+          const target = param.type === "AssignmentPattern" ? param.left : param;
+          if (target.type === "Identifier" && binding.parameterStaticTypes[index] === "array") {
+            localArrays.add(target.name);
+          }
+        });
+        const returns = [];
+        const inspect = current => {
+          if (!current?.type) return;
+          if (current !== node && isFunctionNode(current)) return;
+          if (current.type === "VariableDeclarator" && current.id?.type === "Identifier") {
+            if (current.init?.type === "ArrayExpression") {
+              localArrays.add(current.id.name);
+            } else if (current.init?.type === "CallExpression" && current.init.callee.type === "Identifier") {
+              const target = parentScope.lookup(current.init.callee.name);
+              if (target?.returnStaticType === "array") localArrays.add(current.id.name);
+            }
+          }
+          if (current.type === "ReturnStatement") returns.push(current.argument);
+          for (const child of astChildren(current)) inspect(child);
+        };
+        inspect(node.body);
+        if (
+          returns.length > 0 &&
+          returns.every(value => (
+            value?.type === "ArrayExpression" ||
+            (value?.type === "Identifier" && localArrays.has(value.name)) ||
+            (
+              value?.type === "CallExpression" &&
+              value.callee.type === "Identifier" &&
+              parentScope.lookup(value.callee.name)?.returnStaticType === "array"
+            )
+          ))
+        ) {
+          binding.returnStaticType = "array";
+          changed = true;
+        }
+      }
+    }
+
+    for (const moduleRecord of this.graph.modules) {
+      const scope = this.moduleScopes.get(moduleRecord);
+      for (const original of moduleRecord.ast.body) {
+        const statement = original.declaration ?? original;
+        if (statement.type !== "VariableDeclaration") continue;
+        for (const declaration of statement.declarations) {
+          if (
+            declaration.id?.type !== "Identifier" ||
+            declaration.init?.type !== "CallExpression" ||
+            declaration.init.callee.type !== "Identifier"
+          ) continue;
+          const variable = this.nodeBindings.get(declaration);
+          const target = scope.lookup(declaration.init.callee.name);
+          if (variable?.type !== "variable" || target?.type !== "function") continue;
+          variable.staticType = target.returnStaticType ?? variable.staticType;
+          variable.staticObjectShape =
+            target.returnStaticObjectShape ??
+            variable.staticObjectShape;
+        }
+      }
+    }
+  }
+
+  analyzeStaticObject(declaration, program, parents) {
+    const properties = [];
+    const propertySet = new Set();
+    for (const property of declaration.init.properties) {
+      const name = objectPropertyName(property);
+      if (name === null) return null;
+      if (!propertySet.has(name)) {
+        propertySet.add(name);
+        properties.push(name);
+      }
+    }
+
+    let root = program;
+    let ancestor = declaration;
+    while (parents.has(ancestor)) {
+      ancestor = parents.get(ancestor);
+      if (
+        ancestor.type === "ExportNamedDeclaration" ||
+        ancestor.type === "ExportDefaultDeclaration"
+      ) return null;
+      if (isFunctionNode(ancestor)) {
+        root = ancestor;
+        break;
+      }
+    }
+
+    const variableName = declaration.id.name;
+    let isStatic = true;
+    const inspect = node => {
+      if (!isStatic || !node?.type) return;
+      if (
+        node.type === "Identifier" &&
+        node.name === variableName &&
+        node !== declaration.id
+      ) {
+        const parent = parents.get(node);
+        if (isNonReferenceIdentifier(node, parent)) {
+          // Property names and labels are not variable references.
+        } else if (parent?.type === "MemberExpression" && parent.object === node) {
+          const name = propertyName(parent);
+          const memberParent = parents.get(parent);
+          if (
+            name === null ||
+            (memberParent?.type === "CallExpression" && memberParent.callee === parent)
+          ) {
+            isStatic = false;
+            return;
+          }
+          if (!propertySet.has(name)) {
+            propertySet.add(name);
+            properties.push(name);
+          }
+        } else {
+          isStatic = false;
+          return;
+        }
+      }
+      for (const child of astChildren(node)) inspect(child);
+    };
+    inspect(root);
+    if (!isStatic) return null;
+
+    return this.createStaticShape(properties);
+  }
+
+  discoverStaticClasses() {
+    const classProperties = new Map(
+      [...this.classes.values()].map(info => [info, []])
+    );
+    const classPropertySets = new Map(
+      [...this.classes.values()].map(info => [info, new Set()])
+    );
+    const safeClasses = new Map(
+      [...this.classes.values()].map(info => [info, true])
+    );
+    const instanceCandidates = [];
+
+    const addProperty = (info, name) => {
+      const names = classProperties.get(info);
+      const namesSet = classPropertySets.get(info);
+      if (!namesSet.has(name)) {
+        namesSet.add(name);
+        names.push(name);
+      }
+    };
+
+    for (const info of this.classes.values()) {
+      for (const field of info.fields) {
+        const name = objectPropertyName({
+          ...field,
+          type: "Property",
+          kind: "init",
+          method: false
+        });
+        if (name === null) {
+          safeClasses.set(info, false);
+        } else {
+          addProperty(info, name);
+        }
+      }
+      const parents = new WeakMap();
+      const inspectClass = (node, parent = null) => {
+        if (!node?.type || !safeClasses.get(info)) return;
+        if (parent) parents.set(node, parent);
+        if (node.type === "ThisExpression") {
+          if (parent?.type !== "MemberExpression" || parent.object !== node) {
+            safeClasses.set(info, false);
+            return;
+          }
+          const name = propertyName(parent);
+          if (name === null) {
+            safeClasses.set(info, false);
+            return;
+          }
+          const memberParent = parents.get(parent);
+          if (memberParent?.type === "CallExpression" && memberParent.callee === parent) {
+            safeClasses.set(info, false);
+            return;
+          }
+          addProperty(info, name);
+        }
+        for (const child of astChildren(node)) inspectClass(child, node);
+      };
+      inspectClass(info.node);
+    }
+
+    for (const moduleRecord of this.graph.modules) {
+      const parents = new WeakMap();
+      const visit = (node, parent = null) => {
+        if (!node?.type) return;
+        if (parent) parents.set(node, parent);
+        if (node.type === "NewExpression" && node.callee?.type === "Identifier") {
+          const binding = this.moduleScopes.get(moduleRecord).lookup(node.callee.name);
+          if (binding?.type === "class") {
+            const info = binding.classInfo;
+            const declaration = parent?.type === "VariableDeclarator" && parent.init === node
+              ? parent
+              : null;
+            if (!declaration || declaration.id?.type !== "Identifier") {
+              safeClasses.set(info, false);
+            } else {
+              instanceCandidates.push({info, node, declaration, program: moduleRecord.ast, parents});
+            }
+          }
+        }
+        for (const child of astChildren(node)) visit(child, node);
+      };
+      visit(moduleRecord.ast);
+    }
+
+    for (const candidate of instanceCandidates) {
+      if (!safeClasses.get(candidate.info)) continue;
+      const properties = this.analyzeStaticClassInstance(candidate);
+      if (!properties) {
+        safeClasses.set(candidate.info, false);
+        continue;
+      }
+      for (const name of properties) addProperty(candidate.info, name);
+    }
+
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const info of this.classes.values()) {
+        if (!info.parent) continue;
+        if (safeClasses.get(info) !== safeClasses.get(info.parent)) {
+          if (safeClasses.get(info)) {
+            safeClasses.set(info, false);
+            changed = true;
+          }
+          if (safeClasses.get(info.parent)) {
+            safeClasses.set(info.parent, false);
+            changed = true;
+          }
+        }
+      }
+    }
+
+    const ordered = [...this.classes.values()]
+      .sort((left, right) => this.classDepth(left) - this.classDepth(right));
+    for (const info of ordered) {
+      if (!safeClasses.get(info)) continue;
+      const properties = [...(info.parent?.staticObjectShape?.properties ?? [])];
+      const propertySet = new Set(properties);
+      for (const name of classProperties.get(info)) {
+        if (!propertySet.has(name)) {
+          propertySet.add(name);
+          properties.push(name);
+        }
+      }
+      const shape = {
+        id: this.staticShapes.length + 1,
+        properties,
+        slots: new Map(properties.map((name, index) => [name, index + 1])),
+        classInfo: info
+      };
+      info.staticObjectShape = shape;
+      this.staticShapes.push(shape);
+    }
+
+    for (const candidate of instanceCandidates) {
+      if (!candidate.info.staticObjectShape) continue;
+      this.staticClassInstances.set(candidate.node, candidate.info);
+      const binding = this.nodeBindings.get(candidate.declaration);
+      if (binding?.type === "variable") {
+        binding.staticObjectShape = candidate.info.staticObjectShape;
+        binding.staticClassInfo = candidate.info;
+      }
+    }
+  }
+
+  analyzeStaticClassInstance({info, declaration, program, parents}) {
+    const properties = [];
+    const propertySet = new Set();
+    let root = program;
+    let ancestor = declaration;
+    while (parents.has(ancestor)) {
+      ancestor = parents.get(ancestor);
+      if (
+        ancestor.type === "ExportNamedDeclaration" ||
+        ancestor.type === "ExportDefaultDeclaration"
+      ) return null;
+      if (isFunctionNode(ancestor)) {
+        root = ancestor;
+        break;
+      }
+    }
+
+    const variableName = declaration.id.name;
+    let isStatic = true;
+    const inspect = node => {
+      if (!isStatic || !node?.type) return;
+      if (
+        node.type === "Identifier" &&
+        node.name === variableName &&
+        node !== declaration.id
+      ) {
+        const parent = parents.get(node);
+        if (isNonReferenceIdentifier(node, parent)) {
+          // Property names and labels are not variable references.
+        } else if (parent?.type === "MemberExpression" && parent.object === node) {
+          const name = propertyName(parent);
+          if (name === null) {
+            isStatic = false;
+            return;
+          }
+          const memberParent = parents.get(parent);
+          const isMethodCall =
+            memberParent?.type === "CallExpression" &&
+            memberParent.callee === parent;
+          if (isMethodCall) {
+            if (!this.lookupInstanceMethod(info, name)) {
+              isStatic = false;
+              return;
+            }
+          } else if (!propertySet.has(name)) {
+            propertySet.add(name);
+            properties.push(name);
+          }
+        } else if (
+          parent?.type === "BinaryExpression" &&
+          parent.operator === "instanceof" &&
+          parent.left === node
+        ) {
+          // The concrete class is known at compile time.
+        } else {
+          isStatic = false;
+          return;
+        }
+      }
+      for (const child of astChildren(node)) inspect(child);
+    };
+    inspect(root);
+    return isStatic ? properties : null;
+  }
+
+  lookupInstanceMethod(info, name) {
+    let current = info;
+    while (current) {
+      const method = current.methods.get(name);
+      if (method) return method;
+      current = current.parent;
+    }
+    return null;
+  }
+
+  isClassOrSubclass(info, expected) {
+    let current = info;
+    while (current) {
+      if (current === expected) return true;
+      current = current.parent;
+    }
+    return false;
+  }
+
   makeContext(scope, extra = {}) {
     return {
       scope,
@@ -557,6 +1560,11 @@ export class JavaScriptToIRCompiler {
         "param",
         `param:${binding.procedure.id}:${param.name}`
       );
+      local.staticType = binding.parameterStaticTypes?.[index] ?? null;
+      local.staticObjectShape = binding.parameterStaticObjectShapes?.[index] ?? null;
+      local.staticArrayElementType =
+        binding.parameterStaticArrayElementTypes?.[index] ??
+        null;
       body.push(this.ir.setVariable(local.variable, this.ir.argumentExpression(binding.procedure.params[index])));
     });
     const statements = node.body.type === "BlockStatement"
@@ -596,6 +1604,10 @@ export class JavaScriptToIRCompiler {
       body.push(this.ir.setVariable(local.variable, this.ir.argumentExpression(method.procedure.params[index])));
     });
     const thisBinding = scope.lookup("this");
+    if (thisBinding && !method.static && info.staticObjectShape) {
+      thisBinding.staticObjectShape = info.staticObjectShape;
+      thisBinding.staticClassInfo = info;
+    }
     if (method.constructor && thisBinding) {
       if (method.generated && info.parent) {
         const parentConstructor = info.parent.methods.get("constructor");
@@ -612,15 +1624,20 @@ export class JavaScriptToIRCompiler {
         const lowered = field.value
           ? this.compileExpression(field.value, context)
           : {prelude: [], value: literal("")};
-        const setHelper = this.runtime.ensureObjectSet();
-        body.push(
-          ...lowered.prelude,
-          this.ir.call(setHelper.procedure, [
+        body.push(...lowered.prelude);
+        if (info.staticObjectShape) {
+          body.push(this.runtime.staticObjectSet(
+            this.ir.variableExpression(thisBinding.variable),
+            info.staticObjectShape.slots.get(key),
+            lowered.value
+          ));
+        } else {
+          body.push(this.ir.call(this.runtime.ensureObjectSet().procedure, [
             this.ir.variableExpression(thisBinding.variable),
             literal(key),
             lowered.value
-          ])
-        );
+          ]));
+        }
       }
     }
     if (method.node) {
@@ -684,6 +1701,23 @@ export class JavaScriptToIRCompiler {
           if (declaration.id.type !== "Identifier") continue;
           const existing = declarationScope.lookupOwn(declaration.id.name);
           if (existing) {
+            existing.staticType =
+              context.functionBinding?.localStaticTypes?.get(declaration.id.name) ??
+              existing.staticType;
+            existing.staticArrayElementType =
+              context.functionBinding?.localStaticArrayElementTypes?.get(
+                declaration.id.name
+              ) ??
+              existing.staticArrayElementType;
+            existing.staticObjectShape =
+              this.staticObjectShapes.get(declaration.init) ??
+              context.functionBinding?.localStaticObjectShapes?.get(declaration.id.name) ??
+              existing.staticObjectShape;
+            const classInfo = this.staticClassInstances.get(declaration.init);
+            if (classInfo) {
+              existing.staticObjectShape = classInfo.staticObjectShape;
+              existing.staticClassInfo = classInfo;
+            }
             this.nodeBindings.set(declaration, existing);
             continue;
           }
@@ -693,6 +1727,23 @@ export class JavaScriptToIRCompiler {
             node.kind,
             `${context.module.id}:${declarationScope.name}:${declaration.id.name}:${this.scopeCounter++}`
           );
+          binding.staticType =
+            context.functionBinding?.localStaticTypes?.get(declaration.id.name) ??
+            null;
+          binding.staticArrayElementType =
+            context.functionBinding?.localStaticArrayElementTypes?.get(
+              declaration.id.name
+            ) ??
+            null;
+          binding.staticObjectShape =
+            this.staticObjectShapes.get(declaration.init) ??
+            context.functionBinding?.localStaticObjectShapes?.get(declaration.id.name) ??
+            null;
+          const classInfo = this.staticClassInstances.get(declaration.init);
+          if (classInfo) {
+            binding.staticObjectShape = classInfo.staticObjectShape;
+            binding.staticClassInfo = classInfo;
+          }
           this.nodeBindings.set(declaration, binding);
         }
       }
@@ -729,7 +1780,19 @@ export class JavaScriptToIRCompiler {
             );
           if (binding.type !== "variable" || !declaration.init || isFunctionNode(declaration.init)) continue;
           const lowered = this.compileExpression(declaration.init, context);
-          binding.staticType = staticExpressionType(declaration.init) ?? binding.staticType;
+          binding.staticType =
+            lowered.staticType ??
+            staticExpressionType(declaration.init) ??
+            binding.staticType;
+          binding.staticArrayElementType =
+            lowered.staticArrayElementType ??
+            binding.staticArrayElementType;
+          binding.staticObjectShape =
+            lowered.staticObjectShape ??
+            binding.staticObjectShape;
+          binding.staticClassInfo =
+            lowered.staticClassInfo ??
+            binding.staticClassInfo;
           body.push(...lowered.prelude, this.ir.setVariable(binding.variable, lowered.value));
         }
         return body;
@@ -1240,7 +2303,14 @@ export class JavaScriptToIRCompiler {
           this.diagnostics.error("this は class method 内でのみ使用できます", node, context.module.path);
           return {prelude: [], value: literal("")};
         }
-        return {prelude: [], value: this.ir.variableExpression(binding.variable)};
+        return {
+          prelude: [],
+          value: this.ir.variableExpression(binding.variable),
+          staticObjectShape: binding.staticObjectShape ?? null,
+          staticClassInfo: binding.staticClassInfo ?? null,
+          staticType: binding.staticType ?? null,
+          staticArrayElementType: binding.staticArrayElementType ?? null
+        };
       }
       case "BinaryExpression":
         return this.compileBinary(node, context);
@@ -1304,7 +2374,14 @@ export class JavaScriptToIRCompiler {
     const binding = this.resolveIdentifier(node.name, context, node);
     if (!binding) return {prelude: [], value: literal("")};
     if (binding.type === "variable") {
-      return {prelude: [], value: this.ir.variableExpression(binding.variable)};
+      return {
+        prelude: [],
+        value: this.ir.variableExpression(binding.variable),
+        staticObjectShape: binding.staticObjectShape ?? null,
+        staticClassInfo: binding.staticClassInfo ?? null,
+        staticType: binding.staticType ?? null,
+        staticArrayElementType: binding.staticArrayElementType ?? null
+      };
     }
     if (binding.type === "with") {
       return this.callRuntime(
@@ -1324,8 +2401,34 @@ export class JavaScriptToIRCompiler {
     return {
       prelude: [...left.prelude, ...right.prelude],
       left: left.value,
-      right: right.value
+      right: right.value,
+      leftType: left.staticType ?? staticExpressionType(leftNode),
+      rightType: right.staticType ?? staticExpressionType(rightNode)
     };
+  }
+
+  strictEquals(pair) {
+    if (
+      pair.leftType &&
+      pair.rightType &&
+      pair.leftType !== pair.rightType
+    ) {
+      return booleanLiteral(false);
+    }
+    if (pair.leftType === "string" || pair.rightType === "string") {
+      const tag = literal("__js2sb3_string__");
+      return this.runtime.eq(
+        this.ir.expression("operator_join", {
+          STRING1: tag,
+          STRING2: pair.left
+        }),
+        this.ir.expression("operator_join", {
+          STRING1: tag,
+          STRING2: pair.right
+        })
+      );
+    }
+    return this.runtime.eq(pair.left, pair.right);
   }
 
   compileBinary(node, context) {
@@ -1339,6 +2442,14 @@ export class JavaScriptToIRCompiler {
       if (binding?.type !== "class") {
         this.diagnostics.error(`class ${node.right.name} が見つかりません`, node.right, context.module.path);
         return {prelude: object.prelude, value: booleanLiteral(false)};
+      }
+      if (object.staticClassInfo) {
+        return {
+          prelude: object.prelude,
+          value: literal(
+            this.isClassOrSubclass(object.staticClassInfo, binding.classInfo) ? 1 : 0
+          )
+        };
       }
       const call = this.callRuntime(
         this.runtime.ensureInstanceof(),
@@ -1398,7 +2509,14 @@ export class JavaScriptToIRCompiler {
         value: this.runtime.not(this.runtime.lt(pair.left, pair.right))
       };
     }
-    if (node.operator === "!=" || node.operator === "!==") {
+    if (node.operator === "===" || node.operator === "!==") {
+      const equals = this.strictEquals(pair);
+      return {
+        prelude: pair.prelude,
+        value: node.operator === "!==" ? this.runtime.not(equals) : equals
+      };
+    }
+    if (node.operator === "!=") {
       return {
         prelude: pair.prelude,
         value: this.runtime.not(this.runtime.eq(pair.left, pair.right))
@@ -1455,6 +2573,38 @@ export class JavaScriptToIRCompiler {
         return {prelude: [], value: booleanLiteral(true)};
       }
       const target = this.compileMemberParts(node.argument, context);
+      if (target.staticSlot !== null) {
+        return {
+          prelude: [
+            ...target.prelude,
+            this.runtime.staticObjectSet(target.object, target.staticSlot, literal(""))
+          ],
+          value: booleanLiteral(true)
+        };
+      }
+      if (target.staticArrayElement) {
+        const arraySet = this.runtime.ensureArraySet();
+        return {
+          prelude: [
+            ...target.prelude,
+            this.ir.call(arraySet.procedure, [
+              target.object,
+              target.property,
+              literal("")
+            ])
+          ],
+          value: booleanLiteral(true)
+        };
+      }
+      if (target.staticObjectShape) {
+        const call = this.callRuntime(
+          this.runtime.ensureStaticObjectDelete(target.staticObjectShape),
+          [target.object, target.property],
+          context,
+          "static_delete"
+        );
+        return {prelude: [...target.prelude, ...call.prelude], value: call.value};
+      }
       const call = this.callRuntime(
         this.runtime.ensureObjectDelete(),
         [target.object, target.property],
@@ -1517,15 +2667,59 @@ export class JavaScriptToIRCompiler {
     }
     if (node.argument.type === "MemberExpression") {
       const target = this.compileMemberParts(node.argument, context);
+      if (target.staticSlot !== null) {
+        const old = this.makeTemp(context, "update_old");
+        const current = this.runtime.staticObjectGet(target.object, target.staticSlot);
+        const next = this.runtime.add(this.ir.variableExpression(old), literal(delta));
+        return {
+          prelude: [
+            ...target.prelude,
+            this.ir.setVariable(old, current),
+            this.runtime.staticObjectSet(target.object, target.staticSlot, next)
+          ],
+          value: node.prefix ? next : this.ir.variableExpression(old)
+        };
+      }
+      if (target.staticArrayLength) {
+        const old = this.makeTemp(context, "update_old");
+        const length = this.callRuntime(
+          this.runtime.ensureArrayLengthGet(),
+          [target.object],
+          context,
+          "array_length"
+        );
+        const next = this.runtime.add(this.ir.variableExpression(old), literal(delta));
+        return {
+          prelude: [
+            ...target.prelude,
+            ...length.prelude,
+            this.ir.setVariable(old, length.value),
+            this.ir.call(this.runtime.ensureArraySetLength().procedure, [
+              target.object,
+              next
+            ])
+          ],
+          value: node.prefix ? next : this.ir.variableExpression(old)
+        };
+      }
+      const getHelper = target.staticArrayElement
+        ? this.runtime.ensureArrayGet()
+        : target.staticObjectShape
+          ? this.runtime.ensureStaticObjectGet(target.staticObjectShape)
+          : this.runtime.ensureObjectGet();
       const get = this.callRuntime(
-        this.runtime.ensureObjectGet(),
+        getHelper,
         [target.object, target.property],
         context,
         "update_get"
       );
       const old = this.makeTemp(context, "update_old");
       const next = this.runtime.add(get.value, literal(delta));
-      const set = this.runtime.ensureObjectSet();
+      const set = target.staticArrayElement
+        ? this.runtime.ensureArraySet()
+        : target.staticObjectShape
+          ? this.runtime.ensureStaticObjectSet(target.staticObjectShape)
+          : this.runtime.ensureObjectSet();
       const prelude = [
         ...target.prelude,
         ...get.prelude,
@@ -1592,14 +2786,40 @@ export class JavaScriptToIRCompiler {
       let current = null;
       let getPrelude = [];
       if (node.operator !== "=") {
-        const get = this.callRuntime(
-          this.runtime.ensureObjectGet(),
-          [target.object, target.property],
-          context,
-          "assign_get"
-        );
-        current = get.value;
-        getPrelude = get.prelude;
+        if (target.staticSlot !== null) {
+          const currentTemp = this.makeTemp(context, "assigned_current");
+          getPrelude = [this.ir.setVariable(
+            currentTemp,
+            this.runtime.staticObjectGet(target.object, target.staticSlot)
+          )];
+          current = this.ir.variableExpression(currentTemp);
+        } else if (target.staticArrayLength) {
+          const currentTemp = this.makeTemp(context, "assigned_current");
+          const length = this.callRuntime(
+            this.runtime.ensureArrayLengthGet(),
+            [target.object],
+            context,
+            "array_length"
+          );
+          getPrelude = [
+            ...length.prelude,
+            this.ir.setVariable(currentTemp, length.value)
+          ];
+          current = this.ir.variableExpression(currentTemp);
+        } else {
+          const get = this.callRuntime(
+            target.staticArrayElement
+              ? this.runtime.ensureArrayGet()
+              : target.staticObjectShape
+                ? this.runtime.ensureStaticObjectGet(target.staticObjectShape)
+              : this.runtime.ensureObjectGet(),
+            [target.object, target.property],
+            context,
+            "assign_get"
+          );
+          current = get.value;
+          getPrelude = get.prelude;
+        }
       }
       const right = this.compileExpression(node.right, context);
       const value = node.operator === "="
@@ -1612,18 +2832,47 @@ export class JavaScriptToIRCompiler {
           context
         );
       const temp = this.makeTemp(context, "assigned_value");
-      const setHelper = this.runtime.ensureObjectSet();
+      let setStatement;
+      if (target.staticSlot !== null) {
+        setStatement = this.runtime.staticObjectSet(
+          target.object,
+          target.staticSlot,
+          this.ir.variableExpression(temp)
+        );
+      } else if (target.staticArrayLength) {
+        setStatement = this.ir.call(this.runtime.ensureArraySetLength().procedure, [
+          target.object,
+          this.ir.variableExpression(temp)
+        ]);
+      } else if (target.staticArrayElement) {
+        setStatement = this.ir.call(this.runtime.ensureArraySet().procedure, [
+          target.object,
+          target.property,
+          this.ir.variableExpression(temp)
+        ]);
+      } else if (target.staticObjectShape) {
+        setStatement = this.ir.call(
+          this.runtime.ensureStaticObjectSet(target.staticObjectShape).procedure,
+          [
+            target.object,
+            target.property,
+            this.ir.variableExpression(temp)
+          ]
+        );
+      } else {
+        setStatement = this.ir.call(this.runtime.ensureObjectSet().procedure, [
+          target.object,
+          target.property,
+          this.ir.variableExpression(temp)
+        ]);
+      }
       return {
         prelude: [
           ...target.prelude,
           ...getPrelude,
           ...right.prelude,
           this.ir.setVariable(temp, value),
-          this.ir.call(setHelper.procedure, [
-            target.object,
-            target.property,
-            this.ir.variableExpression(temp)
-          ])
+          setStatement
         ],
         value: this.ir.variableExpression(temp)
       };
@@ -1744,9 +2993,21 @@ export class JavaScriptToIRCompiler {
       if (name === "say" || name === "wait" || name === "ask") {
         return this.compileScratchBuiltin(name, node.arguments, context);
       }
+      if (name === "canvas2d" || name === "renderCanvas2D") {
+        return this.compileCanvas2D(node.arguments, context, node);
+      }
       const binding = this.resolveIdentifier(name, context, node.callee);
       if (binding?.type === "function") {
         const args = this.lowerArguments(node.arguments, context);
+        if (binding.intrinsic === "string_length") {
+          return {
+            prelude: args.prelude,
+            value: this.ir.expression("operator_length", {
+              STRING: args.values[0] ?? literal("")
+            }),
+            staticType: "number"
+          };
+        }
         const call = this.callProcedure(
           binding.procedure,
           binding.returnVariable,
@@ -1754,7 +3015,12 @@ export class JavaScriptToIRCompiler {
           context,
           name
         );
-        return {prelude: [...args.prelude, ...call.prelude], value: call.value};
+        return {
+          prelude: [...args.prelude, ...call.prelude],
+          value: call.value,
+          staticType: binding.returnStaticType ?? null,
+          staticObjectShape: binding.returnStaticObjectShape ?? null
+        };
       }
       if (binding?.type === "with") {
         this.diagnostics.error("with 内の動的関数呼び出しは未対応です", node, context.module.path);
@@ -1770,6 +3036,13 @@ export class JavaScriptToIRCompiler {
       return {prelude: [], value: literal("")};
     }
     const memberName = propertyName(node.callee);
+    if (
+      node.callee.object.type === "Identifier" &&
+      (node.callee.object.name === "canvas2d" || node.callee.object.name === "Canvas2D") &&
+      (memberName === "render" || memberName === "draw")
+    ) {
+      return this.compileCanvas2D(node.arguments, context, node);
+    }
     if (
       node.callee.object.type === "Identifier" &&
       node.callee.object.name === "Math" &&
@@ -1806,7 +3079,12 @@ export class JavaScriptToIRCompiler {
           context,
           memberName
         );
-        return {prelude: [...args.prelude, ...call.prelude], value: call.value};
+        return {
+          prelude: [...args.prelude, ...call.prelude],
+          value: call.value,
+          staticType: exported.returnStaticType ?? null,
+          staticObjectShape: exported.returnStaticObjectShape ?? null
+        };
       }
       if (objectBinding?.type === "class") {
         const method = objectBinding.classInfo.methods.get(`static:${memberName}`);
@@ -1830,6 +3108,7 @@ export class JavaScriptToIRCompiler {
       const index = this.lowerArguments(node.arguments, context);
       return {
         prelude: [...object.prelude, ...index.prelude],
+        staticType: "string",
         value: this.ir.expression("operator_letter_of", {
           LETTER: this.runtime.add(index.values[0] ?? literal(0), literal(1)),
           STRING: object.value
@@ -1842,6 +3121,28 @@ export class JavaScriptToIRCompiler {
     }
     const object = this.compileExpression(node.callee.object, context);
     const args = this.lowerArguments(node.arguments, context);
+    if (object.staticClassInfo) {
+      const method = this.lookupInstanceMethod(object.staticClassInfo, memberName);
+      if (!method) {
+        this.diagnostics.error(
+          `method ${memberName} が見つかりません`,
+          node,
+          context.module.path
+        );
+        return {prelude: [...object.prelude, ...args.prelude], value: literal("")};
+      }
+      const call = this.callProcedure(
+        method.procedure,
+        method.returnVariable,
+        [object.value, ...args.values],
+        context,
+        `method_${memberName}`
+      );
+      return {
+        prelude: [...object.prelude, ...args.prelude, ...call.prelude],
+        value: call.value
+      };
+    }
     const dispatcher = this.ensureDispatcher(memberName, args.values.length);
     const call = this.callProcedure(
       dispatcher.procedure,
@@ -1853,6 +3154,30 @@ export class JavaScriptToIRCompiler {
     return {
       prelude: [...object.prelude, ...args.prelude, ...call.prelude],
       value: call.value
+    };
+  }
+
+  compileCanvas2D(argumentNodes, context, node) {
+    if (argumentNodes.length === 0) {
+      this.diagnostics.error(
+        "canvas2d には framebuffer 配列が必要です",
+        node,
+        context.module.path
+      );
+      return {prelude: [], value: literal("")};
+    }
+    const args = this.lowerArguments(argumentNodes, context);
+    const renderer = this.runtime.ensureCanvas2DRenderer();
+    return {
+      prelude: [
+        ...args.prelude,
+        this.ir.call(renderer.procedure, [
+          args.values[0],
+          args.values[1] ?? literal(480),
+          args.values[2] ?? literal(360)
+        ])
+      ],
+      value: literal("")
     };
   }
 
@@ -2120,25 +3445,39 @@ export class JavaScriptToIRCompiler {
       return {prelude: [], value: literal("")};
     }
     const args = this.lowerArguments(node.arguments, context);
-    const allocation = this.callRuntime(
-      this.runtime.ensureObjectNew(),
-      [literal(binding.classInfo.name)],
-      context,
-      `new_${binding.classInfo.name}`
-    );
-    const object = this.makeTemp(context, `new_${binding.classInfo.name}_object`);
+    const staticShape = binding.classInfo.staticObjectShape;
+    const allocation = staticShape
+      ? this.allocateStaticShape(
+        staticShape,
+        context,
+        `new_${binding.classInfo.name}_object`
+      )
+      : this.callRuntime(
+        this.runtime.ensureObjectNew(),
+        [literal(binding.classInfo.name)],
+        context,
+        `new_${binding.classInfo.name}`
+      );
+    const object = staticShape
+      ? null
+      : this.makeTemp(context, `new_${binding.classInfo.name}_object`);
     const constructor = binding.classInfo.methods.get("constructor");
+    const objectValue = staticShape
+      ? allocation.value
+      : this.ir.variableExpression(object);
     return {
       prelude: [
         ...args.prelude,
         ...allocation.prelude,
-        this.ir.setVariable(object, allocation.value),
+        ...(object ? [this.ir.setVariable(object, allocation.value)] : []),
         this.ir.call(constructor.procedure, [
-          this.ir.variableExpression(object),
+          objectValue,
           ...args.values
         ])
       ],
-      value: this.ir.variableExpression(object)
+      value: objectValue,
+      staticObjectShape: staticShape ?? null,
+      staticClassInfo: staticShape ? binding.classInfo : null
     };
   }
 
@@ -2147,10 +3486,40 @@ export class JavaScriptToIRCompiler {
     const property = node.computed
       ? this.compileExpression(node.property, context)
       : {prelude: [], value: literal(node.property.name)};
+    const name = propertyName(node);
+    const staticSlot = object.staticObjectShape && name !== null
+      ? object.staticObjectShape.slots.get(name) ?? null
+      : null;
+    const staticPropertyType = object.staticObjectShape && name !== null
+      ? object.staticObjectShape.propertyTypes?.get(name) ?? null
+      : null;
+    const propertyTypes = object.staticObjectShape
+      ? object.staticObjectShape.properties.map(property => (
+        object.staticObjectShape.propertyTypes?.get(property) ?? null
+      ))
+      : [];
+    const staticDynamicPropertyType = (
+      propertyTypes.length > 0 &&
+      propertyTypes[0] !== null &&
+      propertyTypes.every(type => type === propertyTypes[0])
+    ) ? propertyTypes[0] : null;
+    const staticArrayLength = object.staticType === "array" && name === "length";
+    const staticArrayElement = (
+      object.staticType === "array" &&
+      node.computed &&
+      name !== "length"
+    );
     return {
       prelude: [...object.prelude, ...property.prelude],
       object: object.value,
-      property: property.value
+      property: property.value,
+      staticSlot,
+      staticObjectShape: object.staticObjectShape ?? null,
+      staticPropertyType,
+      staticDynamicPropertyType,
+      staticArrayLength,
+      staticArrayElement,
+      staticArrayElementType: object.staticArrayElementType ?? null
     };
   }
 
@@ -2210,6 +3579,58 @@ export class JavaScriptToIRCompiler {
       };
     }
     const target = this.compileMemberParts(node, context);
+    if (target.staticSlot !== null) {
+      const value = this.makeTemp(context, "static_property");
+      return {
+        prelude: [
+          ...target.prelude,
+          this.ir.setVariable(
+            value,
+            this.runtime.staticObjectGet(target.object, target.staticSlot)
+          )
+        ],
+        value: this.ir.variableExpression(value),
+        staticType: target.staticPropertyType
+      };
+    }
+    if (target.staticArrayLength) {
+      const length = this.callRuntime(
+        this.runtime.ensureArrayLengthGet(),
+        [target.object],
+        context,
+        "array_length"
+      );
+      return {
+        prelude: [...target.prelude, ...length.prelude],
+        value: length.value
+      };
+    }
+    if (target.staticArrayElement) {
+      const get = this.callRuntime(
+        this.runtime.ensureArrayGet(),
+        [target.object, target.property],
+        context,
+        "array_get"
+      );
+      return {
+        prelude: [...target.prelude, ...get.prelude],
+        value: get.value,
+        staticType: target.staticArrayElementType
+      };
+    }
+    if (target.staticObjectShape) {
+      const get = this.callRuntime(
+        this.runtime.ensureStaticObjectGet(target.staticObjectShape),
+        [target.object, target.property],
+        context,
+        "static_property_get"
+      );
+      return {
+        prelude: [...target.prelude, ...get.prelude],
+        value: get.value,
+        staticType: target.staticDynamicPropertyType
+      };
+    }
     const get = this.callRuntime(
       this.runtime.ensureObjectGet(),
       [target.object, target.property],
@@ -2224,17 +3645,19 @@ export class JavaScriptToIRCompiler {
 
   compileArray(node, context) {
     const allocation = this.callRuntime(
-      this.runtime.ensureObjectNew(),
-      [literal("Array")],
+      this.runtime.ensureArrayNew(),
+      [literal(node.elements.length)],
       context,
       "new_array"
     );
     const object = this.makeTemp(context, "array");
+    const arraySet = this.runtime.ensureArraySet();
     const body = [
       ...allocation.prelude,
       this.ir.setVariable(object, allocation.value)
     ];
-    const setHelper = this.runtime.ensureObjectSet();
+    let elementStaticType = null;
+    let mixedElementTypes = false;
     let length = 0;
     for (const element of node.elements) {
       if (!element) {
@@ -2246,25 +3669,39 @@ export class JavaScriptToIRCompiler {
         continue;
       }
       const lowered = this.compileExpression(element, context);
+      if (lowered.staticType) {
+        if (elementStaticType && elementStaticType !== lowered.staticType) {
+          mixedElementTypes = true;
+        } else {
+          elementStaticType = lowered.staticType;
+        }
+      } else {
+        mixedElementTypes = true;
+      }
       body.push(
         ...lowered.prelude,
-        this.ir.call(setHelper.procedure, [
+        this.ir.call(
+          arraySet.procedure,
+          [
           this.ir.variableExpression(object),
           literal(length),
           lowered.value
-        ])
+          ]
+        )
       );
       length += 1;
     }
-    body.push(this.ir.call(setHelper.procedure, [
-      this.ir.variableExpression(object),
-      literal("length"),
-      literal(length)
-    ]));
-    return {prelude: body, value: this.ir.variableExpression(object)};
+    return {
+      prelude: body,
+      value: this.ir.variableExpression(object),
+      staticType: "array",
+      staticArrayElementType: mixedElementTypes ? null : elementStaticType
+    };
   }
 
   compileObject(node, context) {
+    const staticShape = this.staticObjectShapes.get(node);
+    if (staticShape) return this.compileStaticObject(node, context, staticShape);
     const allocation = this.callRuntime(
       this.runtime.ensureObjectNew(),
       [literal("Object")],
@@ -2306,6 +3743,51 @@ export class JavaScriptToIRCompiler {
       );
     }
     return {prelude: body, value: this.ir.variableExpression(object)};
+  }
+
+  compileStaticObject(node, context, shape) {
+    const allocation = this.allocateStaticShape(shape, context, "static_object");
+    const body = [...allocation.prelude];
+    for (const property of node.properties) {
+      const name = objectPropertyName(property);
+      const value = this.compileExpression(property.value, context);
+      body.push(
+        ...value.prelude,
+        this.runtime.staticObjectSet(
+          allocation.value,
+          shape.slots.get(name),
+          value.value
+        )
+      );
+    }
+    return {
+      prelude: body,
+      value: allocation.value,
+      staticObjectShape: shape,
+      staticType: "object"
+    };
+  }
+
+  allocateStaticShape(shape, context, hint) {
+    this.runtime.ensureStaticHeap();
+    const object = this.makeTemp(context, hint);
+    const prelude = [
+      this.ir.setVariable(
+        object,
+        this.runtime.sub(
+          literal(0),
+          this.runtime.add(
+            this.runtime.listLength(this.runtime.staticHeapValues),
+            literal(1)
+          )
+        )
+      ),
+      this.runtime.listAdd(this.runtime.staticHeapValues, literal(shape.id))
+    ];
+    for (let index = 0; index < shape.properties.length; index += 1) {
+      prelude.push(this.runtime.listAdd(this.runtime.staticHeapValues, literal("")));
+    }
+    return {prelude, value: this.ir.variableExpression(object)};
   }
 
   compileTemplate(node, context) {

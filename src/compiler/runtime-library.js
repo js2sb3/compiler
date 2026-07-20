@@ -1,6 +1,9 @@
 import {booleanLiteral, literal} from "../ir.js";
 
 const LN2 = 0.6931471805599453;
+const SCRATCH_LIST_LIMIT = 200000;
+const CANVAS_ARRAY_VALUE_PAGES = 64;
+const CANVAS_ARRAY_METADATA_PAGES = 8;
 
 export class RuntimeLibrary {
   constructor(ir) {
@@ -9,11 +12,28 @@ export class RuntimeLibrary {
     this.heapObjects = null;
     this.heapKeys = null;
     this.heapValues = null;
+    this.staticHeapValues = null;
+    this.arrayFlags = null;
+    this.arrayBases = null;
+    this.arrayLengths = null;
+    this.arrayCapacities = null;
+    this.arrayValues = null;
+    this.arrayFlagPages = [];
+    this.arrayBasePages = [];
+    this.arrayLengthPages = [];
+    this.arrayCapacityPages = [];
+    this.arrayValuePages = [];
+    this.nextArrayValue = null;
     this.classNames = null;
     this.classParents = null;
     this.nextObject = null;
     this.error = null;
     this.errorValue = null;
+    this.staticShapes = [];
+  }
+
+  setStaticShapes(shapes) {
+    this.staticShapes = shapes;
   }
 
   expr(op, inputs = {}, fields = {}, extra = {}) {
@@ -60,15 +80,107 @@ export class RuntimeLibrary {
 
   ensureHeap() {
     if (this.heapObjects) return;
+    this.ensureArrayHeap();
     this.heapObjects = this.ir.list("runtime:heap:objects", "__js_heap_objects", {internal: true});
     this.heapKeys = this.ir.list("runtime:heap:keys", "__js_heap_keys", {internal: true});
     this.heapValues = this.ir.list("runtime:heap:values", "__js_heap_values", {internal: true});
     this.classNames = this.ir.list("runtime:classes:names", "__js_class_names", {internal: true});
     this.classParents = this.ir.list("runtime:classes:parents", "__js_class_parents", {internal: true});
+  }
+
+  ensureArrayHeap() {
+    if (this.arrayFlags) return;
+    this.arrayFlags = this.ir.list(
+      "runtime:arrays:flags",
+      "__js_array_flags",
+      {internal: true}
+    );
+    this.arrayBases = this.ir.list(
+      "runtime:arrays:bases",
+      "__js_array_bases",
+      {internal: true}
+    );
+    this.arrayLengths = this.ir.list(
+      "runtime:arrays:lengths",
+      "__js_array_lengths",
+      {internal: true}
+    );
+    this.arrayCapacities = this.ir.list(
+      "runtime:arrays:capacities",
+      "__js_array_capacities",
+      {internal: true}
+    );
+    this.arrayValues = this.ir.list(
+      "runtime:arrays:values",
+      "__js_array_values",
+      {internal: true}
+    );
+    this.arrayFlagPages = [this.arrayFlags];
+    this.arrayBasePages = [this.arrayBases];
+    this.arrayLengthPages = [this.arrayLengths];
+    this.arrayCapacityPages = [this.arrayCapacities];
+    this.arrayValuePages = [this.arrayValues];
     this.nextObject = this.ir.variable(
       "runtime:heap:next",
       "__js_next_object",
       {internal: true, initial: 0}
+    );
+    this.nextArrayValue = this.ir.variable(
+      "runtime:arrays:next_value",
+      "__js_array_next_value",
+      {internal: true, initial: 1}
+    );
+  }
+
+  configureCanvas2DStorage() {
+    this.ensureArrayHeap();
+    const addPages = (pages, count, key, name) => {
+      for (let index = pages.length; index < count; index += 1) {
+        pages.push(this.ir.list(
+          `${key}:page:${index + 1}`,
+          `${name}_${index + 1}`,
+          {internal: true}
+        ));
+      }
+    };
+    addPages(
+      this.arrayValuePages,
+      CANVAS_ARRAY_VALUE_PAGES,
+      "runtime:arrays:values",
+      "__js_array_values"
+    );
+    addPages(
+      this.arrayFlagPages,
+      CANVAS_ARRAY_METADATA_PAGES,
+      "runtime:arrays:flags",
+      "__js_array_flags"
+    );
+    addPages(
+      this.arrayBasePages,
+      CANVAS_ARRAY_METADATA_PAGES,
+      "runtime:arrays:bases",
+      "__js_array_bases"
+    );
+    addPages(
+      this.arrayLengthPages,
+      CANVAS_ARRAY_METADATA_PAGES,
+      "runtime:arrays:lengths",
+      "__js_array_lengths"
+    );
+    addPages(
+      this.arrayCapacityPages,
+      CANVAS_ARRAY_METADATA_PAGES,
+      "runtime:arrays:capacities",
+      "__js_array_capacities"
+    );
+  }
+
+  ensureStaticHeap() {
+    if (this.staticHeapValues) return;
+    this.staticHeapValues = this.ir.list(
+      "runtime:heap:static:values",
+      "__js_static_values",
+      {internal: true}
     );
   }
 
@@ -113,6 +225,366 @@ export class RuntimeLibrary {
     return this.stmt("data_deleteoflist", {INDEX: index}, {LIST: list.name}, {list});
   }
 
+  listDeleteAll(list) {
+    return this.stmt("data_deletealloflist", {}, {LIST: list.name}, {list});
+  }
+
+  resetState() {
+    const body = this.ir.lists
+      .filter(list => list.internal)
+      .map(list => this.listDeleteAll(list));
+    if (this.nextObject) {
+      body.push(this.set(this.nextObject, literal(0)));
+    }
+    if (this.nextArrayValue) {
+      body.push(this.set(this.nextArrayValue, literal(1)));
+    }
+    if (this.error) {
+      body.push(this.set(this.error, literal("")));
+    }
+    if (this.errorValue) {
+      body.push(this.set(this.errorValue, literal("")));
+    }
+    return body;
+  }
+
+  staticObjectIndex(object, slot) {
+    return this.add(this.sub(literal(0), object), literal(slot));
+  }
+
+  staticObjectGet(object, slot) {
+    this.ensureStaticHeap();
+    return this.listItem(this.staticHeapValues, this.staticObjectIndex(object, slot));
+  }
+
+  staticObjectSet(object, slot, value) {
+    this.ensureStaticHeap();
+    return this.listReplace(
+      this.staticHeapValues,
+      this.staticObjectIndex(object, slot),
+      value
+    );
+  }
+
+  pagedListLocation(index) {
+    const zeroBased = this.sub(index, literal(1));
+    return {
+      page: this.math(
+        "floor",
+        this.div(zeroBased, literal(SCRATCH_LIST_LIMIT))
+      ),
+      local: this.add(
+        this.mod(zeroBased, literal(SCRATCH_LIST_LIMIT)),
+        literal(1)
+      )
+    };
+  }
+
+  pagedListBranch(pages, index, makeLeaf) {
+    const {page, local} = this.pagedListLocation(index);
+    const build = (start, end) => {
+      if (end - start === 1) return makeLeaf(pages[start], local);
+      const middle = Math.floor((start + end) / 2);
+      return this.controlIf(
+        this.lt(page, literal(middle)),
+        [build(start, middle)],
+        [build(middle, end)]
+      );
+    };
+    return build(0, pages.length);
+  }
+
+  pagedNumericItem(pages, index) {
+    if (pages.length === 1) {
+      return this.listItem(pages[0], index);
+    }
+    const {page, local} = this.pagedListLocation(index);
+    let value = literal(0);
+    for (let pageIndex = 0; pageIndex < pages.length; pageIndex += 1) {
+      value = this.add(
+        value,
+        this.mul(
+          this.eq(page, literal(pageIndex)),
+          this.listItem(pages[pageIndex], local)
+        )
+      );
+    }
+    return value;
+  }
+
+  ensurePagedNumericGet(key, name, pages) {
+    if (this.helpers.has(key)) return this.helpers.get(key);
+    const helper = this.makeReturnProcedure(
+      `runtime:${key}`,
+      name,
+      [{name: "index"}]
+    );
+    this.helpers.set(key, helper);
+    const index = this.argument(helper.procedure, 0);
+    helper.procedure.body = [
+      this.set(helper.returnVariable, literal(0)),
+      this.pagedListBranch(
+        pages,
+        index,
+        (list, local) => this.set(
+          helper.returnVariable,
+          this.listItem(list, local)
+        )
+      )
+    ];
+    return helper;
+  }
+
+  ensureArrayFlagGet() {
+    this.ensureArrayHeap();
+    return this.ensurePagedNumericGet(
+      "array_flag_get",
+      "__js_array_flag_get",
+      this.arrayFlagPages
+    );
+  }
+
+  ensureArrayBaseGet() {
+    this.ensureArrayHeap();
+    return this.ensurePagedNumericGet(
+      "array_base_get",
+      "__js_array_base_get",
+      this.arrayBasePages
+    );
+  }
+
+  ensureArrayLengthGet() {
+    this.ensureArrayHeap();
+    return this.ensurePagedNumericGet(
+      "array_length_get",
+      "__js_array_length_get",
+      this.arrayLengthPages
+    );
+  }
+
+  ensureArrayCapacityGet() {
+    this.ensureArrayHeap();
+    return this.ensurePagedNumericGet(
+      "array_capacity_get",
+      "__js_array_capacity_get",
+      this.arrayCapacityPages
+    );
+  }
+
+  pagedListReplace(pages, index, value) {
+    return this.pagedListBranch(
+      pages,
+      index,
+      (list, local) => this.listReplace(list, local, value)
+    );
+  }
+
+  pagedListAppend(pages, index, value) {
+    return this.pagedListBranch(
+      pages,
+      index,
+      list => this.listAdd(list, value)
+    );
+  }
+
+  arrayFlag(object) {
+    this.ensureArrayHeap();
+    return this.pagedNumericItem(this.arrayFlagPages, object);
+  }
+
+  arrayBase(object) {
+    this.ensureArrayHeap();
+    return this.pagedNumericItem(this.arrayBasePages, object);
+  }
+
+  arrayLength(object) {
+    this.ensureArrayHeap();
+    return this.pagedNumericItem(this.arrayLengthPages, object);
+  }
+
+  arrayCapacity(object) {
+    this.ensureArrayHeap();
+    return this.pagedNumericItem(this.arrayCapacityPages, object);
+  }
+
+  arrayIndex(object, index) {
+    return this.add(this.arrayBase(object), index);
+  }
+
+  ensureArrayStorageGet() {
+    if (this.helpers.has("array_storage_get")) {
+      return this.helpers.get("array_storage_get");
+    }
+    this.ensureArrayHeap();
+    const helper = this.makeReturnProcedure(
+      "runtime:array_storage_get",
+      "__js_array_storage_get",
+      [{name: "index"}]
+    );
+    this.helpers.set("array_storage_get", helper);
+    const index = this.argument(helper.procedure, 0);
+    helper.procedure.body = [
+      this.set(helper.returnVariable, literal("")),
+      this.pagedListBranch(
+        this.arrayValuePages,
+        index,
+        (list, local) => this.set(
+          helper.returnVariable,
+          this.listItem(list, local)
+        )
+      )
+    ];
+    return helper;
+  }
+
+  ensureArrayStorageSet() {
+    if (this.helpers.has("array_storage_set")) {
+      return this.helpers.get("array_storage_set");
+    }
+    this.ensureArrayHeap();
+    const procedure = this.ir.procedure(
+      "runtime:array_storage_set",
+      "__js_array_storage_set",
+      [{name: "index"}, {name: "value"}],
+      {generated: true, warp: true}
+    );
+    const helper = {procedure};
+    this.helpers.set("array_storage_set", helper);
+    const index = this.argument(procedure, 0);
+    const value = this.argument(procedure, 1);
+    procedure.body = [
+      this.pagedListBranch(
+        this.arrayValuePages,
+        index,
+        (list, local) => this.controlIf(
+          this.gt(local, this.listLength(list)),
+          [this.listAdd(list, value)],
+          [this.listReplace(list, local, value)]
+        )
+      )
+    ];
+    return helper;
+  }
+
+  appendObjectMetadata(isArray) {
+    this.ensureArrayHeap();
+    const object = this.variable(this.nextObject);
+    return [
+      this.pagedListAppend(
+        this.arrayFlagPages,
+        object,
+        literal(isArray ? 1 : 0)
+      ),
+      this.pagedListAppend(this.arrayBasePages, object, literal(0)),
+      this.pagedListAppend(this.arrayLengthPages, object, literal(0)),
+      this.pagedListAppend(this.arrayCapacityPages, object, literal(0))
+    ];
+  }
+
+  ensureStaticObjectGet(shape) {
+    const key = `static_obj_get:${shape.id}`;
+    if (this.helpers.has(key)) return this.helpers.get(key);
+    const helper = this.makeReturnProcedure(
+      `runtime:${key}`,
+      `__js_static_obj_get_${shape.id}`,
+      [{name: "object"}, {name: "key"}]
+    );
+    this.helpers.set(key, helper);
+    const objectArg = this.argument(helper.procedure, 0);
+    const keyArg = this.argument(helper.procedure, 1);
+    helper.procedure.body = [this.set(helper.returnVariable, literal(""))];
+    for (const property of shape.properties) {
+      helper.procedure.body.push(this.controlIf(
+        this.eq(keyArg, literal(property)),
+        [this.set(
+          helper.returnVariable,
+          this.staticObjectGet(objectArg, shape.slots.get(property))
+        )]
+      ));
+    }
+    return helper;
+  }
+
+  ensureStaticObjectSet(shape) {
+    const key = `static_obj_set:${shape.id}`;
+    if (this.helpers.has(key)) return this.helpers.get(key);
+    const helper = this.makeReturnProcedure(
+      `runtime:${key}`,
+      `__js_static_obj_set_${shape.id}`,
+      [{name: "object"}, {name: "key"}, {name: "value"}]
+    );
+    this.helpers.set(key, helper);
+    const objectArg = this.argument(helper.procedure, 0);
+    const keyArg = this.argument(helper.procedure, 1);
+    const valueArg = this.argument(helper.procedure, 2);
+    for (const property of shape.properties) {
+      helper.procedure.body.push(this.controlIf(
+        this.eq(keyArg, literal(property)),
+        [this.staticObjectSet(objectArg, shape.slots.get(property), valueArg)]
+      ));
+    }
+    helper.procedure.body.push(this.set(helper.returnVariable, valueArg));
+    return helper;
+  }
+
+  ensureStaticObjectDelete(shape) {
+    const key = `static_obj_delete:${shape.id}`;
+    if (this.helpers.has(key)) return this.helpers.get(key);
+    const helper = this.makeReturnProcedure(
+      `runtime:${key}`,
+      `__js_static_obj_delete_${shape.id}`,
+      [{name: "object"}, {name: "key"}]
+    );
+    this.helpers.set(key, helper);
+    const objectArg = this.argument(helper.procedure, 0);
+    const keyArg = this.argument(helper.procedure, 1);
+    for (const property of shape.properties) {
+      helper.procedure.body.push(this.controlIf(
+        this.eq(keyArg, literal(property)),
+        [this.staticObjectSet(objectArg, shape.slots.get(property), literal(""))]
+      ));
+    }
+    helper.procedure.body.push(this.set(helper.returnVariable, booleanLiteral(true)));
+    return helper;
+  }
+
+  staticObjectGetStatements(object, key, returnVariable) {
+    const shapeId = this.staticObjectGet(object, 0);
+    const body = [];
+    for (const shape of this.staticShapes) {
+      for (const property of shape.properties) {
+        body.push(this.controlIf(
+          this.and(
+            this.eq(shapeId, literal(shape.id)),
+            this.eq(key, literal(property))
+          ),
+          [this.set(
+            returnVariable,
+            this.staticObjectGet(object, shape.slots.get(property))
+          )]
+        ));
+      }
+    }
+    return body;
+  }
+
+  staticObjectSetStatements(object, key, value) {
+    const shapeId = this.staticObjectGet(object, 0);
+    const body = [];
+    for (const shape of this.staticShapes) {
+      for (const property of shape.properties) {
+        body.push(this.controlIf(
+          this.and(
+            this.eq(shapeId, literal(shape.id)),
+            this.eq(key, literal(property))
+          ),
+          [this.staticObjectSet(object, shape.slots.get(property), value)]
+        ));
+      }
+    }
+    return body;
+  }
+
   makeReturnProcedure(key, name, params, options = {}) {
     const returnVariable = this.ir.variable(
       `return:${key}`,
@@ -127,9 +599,234 @@ export class RuntimeLibrary {
     return {procedure, returnVariable};
   }
 
+  ensureArrayReserve() {
+    if (this.helpers.has("array_reserve")) return this.helpers.get("array_reserve");
+    this.ensureArrayHeap();
+    const storageGet = this.ensureArrayStorageGet();
+    const storageSet = this.ensureArrayStorageSet();
+    const baseGet = this.ensureArrayBaseGet();
+    const capacityGet = this.ensureArrayCapacityGet();
+    const helper = this.makeReturnProcedure(
+      "runtime:array_reserve",
+      "__js_array_reserve",
+      [{name: "array"}, {name: "capacity"}]
+    );
+    this.helpers.set("array_reserve", helper);
+    const oldBase = this.ir.variable(
+      "runtime:array_reserve:old_base",
+      "__js_array_reserve_old_base",
+      {internal: true}
+    );
+    const oldCapacity = this.ir.variable(
+      "runtime:array_reserve:old_capacity",
+      "__js_array_reserve_old_capacity",
+      {internal: true}
+    );
+    const newBase = this.ir.variable(
+      "runtime:array_reserve:new_base",
+      "__js_array_reserve_new_base",
+      {internal: true}
+    );
+    const newCapacity = this.ir.variable(
+      "runtime:array_reserve:new_capacity",
+      "__js_array_reserve_new_capacity",
+      {internal: true}
+    );
+    const index = this.ir.variable(
+      "runtime:array_reserve:index",
+      "__js_array_reserve_index",
+      {internal: true}
+    );
+    const objectArg = this.argument(helper.procedure, 0);
+    const minimumArg = this.argument(helper.procedure, 1);
+    const sourceIndex = this.add(
+      this.variable(oldBase),
+      this.variable(index)
+    );
+    const destinationIndex = this.add(
+      this.variable(newBase),
+      this.variable(index)
+    );
+    const copyOrBlank = this.controlIf(
+      this.lt(this.variable(index), this.variable(oldCapacity)),
+      [
+        this.ir.call(storageGet.procedure, [sourceIndex]),
+        this.ir.call(storageSet.procedure, [
+          destinationIndex,
+          this.variable(storageGet.returnVariable)
+        ])
+      ],
+      [this.ir.call(storageSet.procedure, [destinationIndex, literal("")])]
+    );
+    helper.procedure.body = [
+      this.ir.call(baseGet.procedure, [objectArg]),
+      this.set(oldBase, this.variable(baseGet.returnVariable)),
+      this.ir.call(capacityGet.procedure, [objectArg]),
+      this.set(oldCapacity, this.variable(capacityGet.returnVariable)),
+      this.set(newBase, this.variable(oldBase)),
+      this.controlIf(this.lt(this.variable(oldCapacity), minimumArg), [
+        this.set(newCapacity, this.mul(this.variable(oldCapacity), literal(2))),
+        this.controlIf(this.lt(this.variable(newCapacity), literal(4)), [
+          this.set(newCapacity, literal(4))
+        ]),
+        this.controlIf(this.lt(this.variable(newCapacity), minimumArg), [
+          this.set(newCapacity, minimumArg)
+        ]),
+        this.set(newBase, this.variable(this.nextArrayValue)),
+        this.set(index, literal(0)),
+        this.stmt("control_repeat_until", {
+          CONDITION: this.not(this.lt(this.variable(index), this.variable(newCapacity))),
+          SUBSTACK: [
+            copyOrBlank,
+            this.change(index, literal(1))
+          ]
+        }),
+        this.set(
+          this.nextArrayValue,
+          this.add(this.variable(newBase), this.variable(newCapacity))
+        ),
+        this.pagedListReplace(
+          this.arrayBasePages,
+          objectArg,
+          this.variable(newBase)
+        ),
+        this.pagedListReplace(
+          this.arrayCapacityPages,
+          objectArg,
+          this.variable(newCapacity)
+        )
+      ]),
+      this.set(helper.returnVariable, this.variable(newBase))
+    ];
+    return helper;
+  }
+
+  ensureArrayGet() {
+    if (this.helpers.has("array_get")) return this.helpers.get("array_get");
+    this.ensureArrayHeap();
+    const storageGet = this.ensureArrayStorageGet();
+    const baseGet = this.ensureArrayBaseGet();
+    const lengthGet = this.ensureArrayLengthGet();
+    const helper = this.makeReturnProcedure(
+      "runtime:array_get",
+      "__js_array_get",
+      [{name: "array"}, {name: "index"}]
+    );
+    this.helpers.set("array_get", helper);
+    const objectArg = this.argument(helper.procedure, 0);
+    const indexArg = this.argument(helper.procedure, 1);
+    const inBounds = this.and(
+      this.not(this.lt(indexArg, literal(0))),
+      this.lt(indexArg, this.variable(lengthGet.returnVariable))
+    );
+    helper.procedure.body = [
+      this.set(helper.returnVariable, literal("")),
+      this.ir.call(lengthGet.procedure, [objectArg]),
+      this.controlIf(inBounds, [
+        this.ir.call(baseGet.procedure, [objectArg]),
+        this.ir.call(storageGet.procedure, [
+          this.add(this.variable(baseGet.returnVariable), indexArg)
+        ]),
+        this.set(
+          helper.returnVariable,
+          this.variable(storageGet.returnVariable)
+        )
+      ])
+    ];
+    return helper;
+  }
+
+  ensureArraySet() {
+    if (this.helpers.has("array_set")) return this.helpers.get("array_set");
+    this.ensureArrayHeap();
+    const reserve = this.ensureArrayReserve();
+    const storageSet = this.ensureArrayStorageSet();
+    const lengthGet = this.ensureArrayLengthGet();
+    const helper = this.makeReturnProcedure(
+      "runtime:array_set",
+      "__js_array_set",
+      [{name: "array"}, {name: "index"}, {name: "value"}]
+    );
+    this.helpers.set("array_set", helper);
+    const objectArg = this.argument(helper.procedure, 0);
+    const indexArg = this.argument(helper.procedure, 1);
+    const valueArg = this.argument(helper.procedure, 2);
+    helper.procedure.body = [
+      this.ir.call(reserve.procedure, [
+        objectArg,
+        this.add(indexArg, literal(1))
+      ]),
+      this.ir.call(storageSet.procedure, [
+        this.add(this.variable(reserve.returnVariable), indexArg),
+        valueArg
+      ]),
+      this.ir.call(lengthGet.procedure, [objectArg]),
+      this.controlIf(
+        this.gt(
+          this.add(indexArg, literal(1)),
+          this.variable(lengthGet.returnVariable)
+        ),
+        [
+          this.pagedListReplace(
+            this.arrayLengthPages,
+            objectArg,
+            this.add(indexArg, literal(1))
+          )
+        ]
+      ),
+      this.set(helper.returnVariable, valueArg)
+    ];
+    return helper;
+  }
+
+  ensureArraySetLength() {
+    if (this.helpers.has("array_set_length")) return this.helpers.get("array_set_length");
+    this.ensureArrayHeap();
+    const reserve = this.ensureArrayReserve();
+    const helper = this.makeReturnProcedure(
+      "runtime:array_set_length",
+      "__js_array_set_length",
+      [{name: "array"}, {name: "length"}]
+    );
+    this.helpers.set("array_set_length", helper);
+    const objectArg = this.argument(helper.procedure, 0);
+    const lengthArg = this.argument(helper.procedure, 1);
+    helper.procedure.body = [
+      this.ir.call(reserve.procedure, [objectArg, lengthArg]),
+      this.pagedListReplace(this.arrayLengthPages, objectArg, lengthArg),
+      this.set(helper.returnVariable, lengthArg)
+    ];
+    return helper;
+  }
+
+  ensureArrayNew() {
+    if (this.helpers.has("array_new")) return this.helpers.get("array_new");
+    this.ensureArrayHeap();
+    const setLength = this.ensureArraySetLength();
+    const helper = this.makeReturnProcedure(
+      "runtime:array_new",
+      "__js_array_new",
+      [{name: "length"}]
+    );
+    this.helpers.set("array_new", helper);
+    helper.procedure.body = [
+      this.change(this.nextObject, literal(1)),
+      ...this.appendObjectMetadata(true),
+      this.ir.call(setLength.procedure, [
+        this.variable(this.nextObject),
+        this.argument(helper.procedure, 0)
+      ]),
+      this.set(helper.returnVariable, this.variable(this.nextObject))
+    ];
+    return helper;
+  }
+
   ensureObjectGet() {
     if (this.helpers.has("obj_get")) return this.helpers.get("obj_get");
     this.ensureHeap();
+    const arrayGet = this.ensureArrayGet();
+    const flagGet = this.ensureArrayFlagGet();
+    const lengthGet = this.ensureArrayLengthGet();
     const helper = this.makeReturnProcedure(
       "runtime:obj_get",
       "__js_obj_get",
@@ -145,8 +842,7 @@ export class RuntimeLibrary {
       this.eq(this.listItem(this.heapObjects, indexValue), objectArg),
       this.eq(this.listItem(this.heapKeys, indexValue), keyArg)
     );
-    helper.procedure.body = [
-      this.set(helper.returnVariable, literal("")),
+    const search = [
       this.set(index, literal(1)),
       this.set(found, literal(0)),
       this.stmt("control_repeat_until", {
@@ -163,12 +859,42 @@ export class RuntimeLibrary {
         ]
       })
     ];
+    const arrayRead = this.controlIf(
+      this.eq(keyArg, literal("length")),
+      [
+        this.ir.call(lengthGet.procedure, [objectArg]),
+        this.set(helper.returnVariable, this.variable(lengthGet.returnVariable))
+      ],
+      [
+        this.ir.call(arrayGet.procedure, [objectArg, keyArg]),
+        this.set(helper.returnVariable, this.variable(arrayGet.returnVariable))
+      ]
+    );
+    const objectRead = this.staticShapes.length > 0
+      ? [this.controlIf(
+        this.lt(objectArg, literal(0)),
+        this.staticObjectGetStatements(objectArg, keyArg, helper.returnVariable),
+        search
+      )]
+      : search;
+    helper.procedure.body = [
+      this.set(helper.returnVariable, literal("")),
+      this.ir.call(flagGet.procedure, [objectArg]),
+      this.controlIf(
+        this.eq(this.variable(flagGet.returnVariable), literal(1)),
+        [arrayRead],
+        objectRead
+      )
+    ];
     return helper;
   }
 
   ensureObjectSet() {
     if (this.helpers.has("obj_set")) return this.helpers.get("obj_set");
     this.ensureHeap();
+    const arraySet = this.ensureArraySet();
+    const arraySetLength = this.ensureArraySetLength();
+    const flagGet = this.ensureArrayFlagGet();
     const helper = this.makeReturnProcedure(
       "runtime:obj_set",
       "__js_obj_set",
@@ -184,7 +910,7 @@ export class RuntimeLibrary {
       this.eq(this.listItem(this.heapObjects, this.variable(index)), objectArg),
       this.eq(this.listItem(this.heapKeys, this.variable(index)), keyArg)
     );
-    helper.procedure.body = [
+    const search = [
       this.set(index, literal(1)),
       this.set(found, literal(0)),
       this.stmt("control_repeat_until", {
@@ -204,7 +930,27 @@ export class RuntimeLibrary {
         this.listAdd(this.heapObjects, objectArg),
         this.listAdd(this.heapKeys, keyArg),
         this.listAdd(this.heapValues, valueArg)
-      ]),
+      ])
+    ];
+    const arrayWrite = this.controlIf(
+      this.eq(keyArg, literal("length")),
+      [this.ir.call(arraySetLength.procedure, [objectArg, valueArg])],
+      [this.ir.call(arraySet.procedure, [objectArg, keyArg, valueArg])]
+    );
+    const objectWrite = this.staticShapes.length > 0
+      ? [this.controlIf(
+        this.lt(objectArg, literal(0)),
+        this.staticObjectSetStatements(objectArg, keyArg, valueArg),
+        search
+      )]
+      : search;
+    helper.procedure.body = [
+      this.ir.call(flagGet.procedure, [objectArg]),
+      this.controlIf(
+        this.eq(this.variable(flagGet.returnVariable), literal(1)),
+        [arrayWrite],
+        objectWrite
+      ),
       this.set(helper.returnVariable, valueArg)
     ];
     return helper;
@@ -213,6 +959,8 @@ export class RuntimeLibrary {
   ensureObjectDelete() {
     if (this.helpers.has("obj_delete")) return this.helpers.get("obj_delete");
     this.ensureHeap();
+    const arraySet = this.ensureArraySet();
+    const flagGet = this.ensureArrayFlagGet();
     const helper = this.makeReturnProcedure(
       "runtime:obj_delete",
       "__js_obj_delete",
@@ -225,7 +973,7 @@ export class RuntimeLibrary {
       this.eq(this.listItem(this.heapObjects, this.variable(index)), this.argument(helper.procedure, 0)),
       this.eq(this.listItem(this.heapKeys, this.variable(index)), this.argument(helper.procedure, 1))
     );
-    helper.procedure.body = [
+    const search = [
       this.set(index, literal(1)),
       this.set(found, literal(0)),
       this.stmt("control_repeat_until", {
@@ -244,7 +992,33 @@ export class RuntimeLibrary {
             this.change(index, literal(1))
           ])
         ]
-      }),
+      })
+    ];
+    const objectDelete = this.staticShapes.length > 0
+      ? [this.controlIf(
+        this.lt(this.argument(helper.procedure, 0), literal(0)),
+        this.staticObjectSetStatements(
+          this.argument(helper.procedure, 0),
+          this.argument(helper.procedure, 1),
+          literal("")
+        ),
+        search
+      )]
+      : search;
+    helper.procedure.body = [
+      this.ir.call(flagGet.procedure, [this.argument(helper.procedure, 0)]),
+      this.controlIf(
+        this.eq(this.variable(flagGet.returnVariable), literal(1)),
+        [this.controlIf(
+          this.not(this.eq(this.argument(helper.procedure, 1), literal("length"))),
+          [this.ir.call(arraySet.procedure, [
+            this.argument(helper.procedure, 0),
+            this.argument(helper.procedure, 1),
+            literal("")
+          ])]
+        )],
+        objectDelete
+      ),
       this.set(helper.returnVariable, booleanLiteral(true))
     ];
     return helper;
@@ -262,6 +1036,7 @@ export class RuntimeLibrary {
     this.helpers.set("obj_new", helper);
     helper.procedure.body = [
       this.change(this.nextObject, literal(1)),
+      ...this.appendObjectMetadata(false),
       this.ir.call(setHelper.procedure, [
         this.variable(this.nextObject),
         literal("__class"),
@@ -385,6 +1160,78 @@ export class RuntimeLibrary {
       );
     }
     helper.procedure.body.push(this.set(helper.returnVariable, this.variable(sum)));
+    return helper;
+  }
+
+  ensureCanvas2DRenderer() {
+    if (this.helpers.has("canvas2d_render")) {
+      return this.helpers.get("canvas2d_render");
+    }
+    this.ensureArrayHeap();
+    const arrayGet = this.ensureArrayGet();
+    const lengthGet = this.ensureArrayLengthGet();
+    const procedure = this.ir.procedure(
+      "runtime:canvas2d:render",
+      "__js_canvas2d_render",
+      [{name: "framebuffer"}, {name: "width"}, {name: "height"}],
+      {generated: true, warp: true}
+    );
+    const helper = {procedure};
+    this.helpers.set("canvas2d_render", helper);
+
+    const index = this.ir.variable(
+      "runtime:canvas2d:index",
+      "__js_canvas2d_index",
+      {internal: true, initial: 0}
+    );
+    const framebufferLength = this.ir.variable(
+      "runtime:canvas2d:length",
+      "__js_canvas2d_length",
+      {internal: true, initial: 0}
+    );
+    const framebuffer = this.argument(procedure, 0);
+    const width = this.math("floor", this.argument(procedure, 1));
+    const height = this.math("floor", this.argument(procedure, 2));
+    const indexValue = this.variable(index);
+    const column = this.mod(indexValue, width);
+    const row = this.math("floor", this.div(indexValue, width));
+    const hasDimensions = this.and(
+      this.gt(width, literal(0)),
+      this.gt(height, literal(0))
+    );
+    const hasPixel = this.and(
+      this.lt(indexValue, this.variable(framebufferLength)),
+      this.lt(indexValue, this.mul(width, height))
+    );
+    const onStage = this.and(
+      this.lt(column, literal(480)),
+      this.lt(row, literal(360))
+    );
+
+    procedure.body = [
+      this.stmt("pen_setPenSizeTo", {SIZE: literal(1)}),
+      this.ir.call(lengthGet.procedure, [framebuffer]),
+      this.set(framebufferLength, this.variable(lengthGet.returnVariable)),
+      this.set(index, literal(0)),
+      this.stmt("control_repeat_until", {
+        CONDITION: this.not(this.and(hasDimensions, hasPixel)),
+        SUBSTACK: [
+          this.controlIf(onStage, [
+            this.ir.call(arrayGet.procedure, [framebuffer, indexValue]),
+            this.stmt("pen_setPenColorToColor", {
+              COLOR: this.variable(arrayGet.returnVariable)
+            }),
+            this.stmt("motion_gotoxy", {
+              X: this.sub(column, literal(240)),
+              Y: this.sub(literal(180), row)
+            }),
+            this.stmt("pen_penDown"),
+            this.stmt("pen_penUp")
+          ]),
+          this.change(index, literal(1))
+        ]
+      })
+    ];
     return helper;
   }
 

@@ -85,16 +85,26 @@ Scratch に直接ない `Math.*` は展開式または生成 helper procedure �
 
 Scratch には object がないため、instance ID と 3 本の平行 list (`object`, `key`, `value`) を heap として使う。
 
-- `new C()` は ID を払い出し、class 名を保存して constructor procedure を呼ぶ。
+- property 集合を静的に確定できる object literal、factory 関数の戻り値、class instance は固定 shape として解析する。
+- 固定 shape の property 名はコンパイル時に slot 番号へ変換し、専用の value list を `object base + slot` だけで直接参照する。
+- factory の戻り値と関数引数を通る固定 shape／array は呼び出し関係と利用方法から伝播させる。
+- 継承 class は親の slot 配置を先頭に引き継ぐため、親 constructor/method も子 instance の同じ index を直接操作できる。
+- 固定 shape 上の computed property は、その shape の property だけを照合して slot を選ぶ。
+- property 集合を保証できない object、列挙、`with` などは従来の 3 list heap にフォールバックする。
+- 固定 shape の `new C()` は value list 上の base を確保し、それ以外は ID と class 名を動的 heap に保存して constructor procedure を呼ぶ。
 - method は `C::method(this, ...)` procedure にする。
-- property get/set/delete は heap helper procedure にする。
+- 固定 shape の property get/set/delete は直接 list index に変換し、動的 shape だけ heap helper procedure にする。
 - `extends` は class-parent table に保存する。
 - `instanceof` と `super` は class-parent tableを参照する。
 - 動的 method 呼び出しは method 名ごとの dispatcher procedure にする。
 
 この方式は JSON 文字列に object 全体を詰める方式より、生成 Scratch ブロックが読め、property 操作も Scratch の list block として追跡できる。
 
-JavaScript の array/property key は 0 始まりのまま heap に保存する。heap 自体を構成する Scratch list の `item (index) of list` と `delete (index) of list` の走査位置だけ 1 始まりにする。文字列の `text[index]` と `charAt(index)` は Scratch の `letter (index + 1) of text` に変換する。
+JavaScript の array は object の property heap から分離し、`base`、`length`、`capacity` と連続 value 領域で表現する。既知の array access は `base + JavaScript index` の Scratch list index に直接変換し、書き込み時は必要な場合だけ capacity を倍増して領域を移す。関数引数など型が確定しない経路でも、array ID の flag を一度確認した後は同じ O(1) の array helper を使い、property key list は走査しない。
+
+JavaScript の array index は 0 始まり、Scratch list は 1 始まりなので、各 array の `base` 自体を Scratch list 上の先頭位置として保持する。文字列の `text[index]` と `charAt(index)` は Scratch の `letter (index + 1) of text` に変換する。
+
+Canvas 2D プロジェクトでは、Scratchの1リスト200,000要素上限を超えるフレームバッファや作業配列に対応するため、array value と metadata をページ化した複数リストへ格納する。
 
 ## 対応範囲と段階
 
@@ -108,6 +118,7 @@ JavaScript の array/property key は 0 始まりのまま heap に保存する�
 - try/catch/throw、void、with
 - async function/await の非 warp 化
 - console.log / Scratch の `say`, `wait`, `ask`
+- `canvas2d(framebuffer, width, height)` の Pen 拡張による24-bit RGBピクセル描画
 
 ### 後続候補
 
