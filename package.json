@@ -20,7 +20,7 @@
     "test": "node --test",
     "lint": "node scripts/check.js",
     "check": "npm run lint && npm test",
-    "example": "node ./bin/js2sb3.js ./examples/demo.js -o ./dist/demo.sb3 --emit-ir ./dist/demo.ir.json --project-json ./dist/project.json"
+    "example": "node ./bin/js2sb3.js build ./examples/demo.js -o ./dist/demo.sb3 --emit-ir ./dist/demo.ir.json --project-json ./dist/project.json"
   },
   "engines": {
     "node": ">=20"
