@@ -12,7 +12,8 @@ const MATH_CONSTANTS = {
   LOG10E: 0.4342944819032518,
   LOG2E: 1.4426950408889634,
   PI: 3.1415926535897932,
-  SQRT1_2: 0.7071067811865475
+  SQRT1_2: 0.7071067811865475,
+  SQRT2: 1.4142135623730951
 };
 
 const BINARY_OPS = {
@@ -140,7 +141,11 @@ const isNonReferenceIdentifier = (node, parent) => {
 
 const staticExpressionType = node => {
   if (!node) return null;
-  if (node.type === "Literal") return typeof node.value;
+  if (node.type === "Literal") return node.value === null ? "null" : typeof node.value;
+  if (node.type === "Identifier") {
+    if (node.name === "undefined") return "undefined";
+    if (node.name === "NaN" || node.name === "Infinity") return "number";
+  }
   if (node.type === "TemplateLiteral") return "string";
   if (node.type === "ArrayExpression") return "array";
   if (node.type === "ObjectExpression" || node.type === "NewExpression") return "object";
@@ -502,8 +507,16 @@ export class JavaScriptToIRCompiler {
       returnVariable,
       node,
       module: moduleRecord,
+      async: Boolean(node.async),
       intrinsic: intrinsicFunction(node)
     };
+    if (node.async) {
+      this.diagnostics.warn(
+        `async function ${name} は Promise を生成せず、await を同期的に評価します`,
+        node,
+        moduleRecord.path
+      );
+    }
     scope.define(name, binding);
     this.nodeBindings.set(node, binding);
     this.functionJobs.push({binding, node, parentScope: scope, module: moduleRecord});
@@ -568,9 +581,17 @@ export class JavaScriptToIRCompiler {
         procedure,
         returnVariable,
         node: element.value,
+        async: Boolean(element.value.async),
         static: element.static,
         constructor: isConstructor
       };
+      if (element.value.async) {
+        this.diagnostics.warn(
+          `async method ${methodName} は Promise を生成せず、await を同期的に評価します`,
+          element.value,
+          moduleRecord.path
+        );
+      }
       info.methods.set(`${element.static ? "static:" : ""}${methodName}`, method);
       this.classJobs.push({info, method, module: moduleRecord});
     }
@@ -1537,12 +1558,44 @@ export class JavaScriptToIRCompiler {
       currentClass: extra.currentClass ?? null,
       currentMethod: extra.currentMethod ?? null,
       loopControl: extra.loopControl ?? null,
+      switchControl: extra.switchControl ?? null,
       withObject: extra.withObject ?? null
     };
   }
 
   contextWith(context, changes) {
     return {...context, ...changes};
+  }
+
+  truthy(lowered) {
+    switch (lowered?.staticType) {
+      case "string":
+        return this.runtime.gt(
+          this.ir.expression("operator_length", {STRING: lowered.value}),
+          literal(0)
+        );
+      case "number":
+        return this.runtime.not(this.runtime.eq(lowered.value, literal(0)));
+      case "boolean":
+        return lowered.value;
+      case "null":
+      case "undefined":
+        return booleanLiteral(false);
+      case "array":
+      case "object":
+      case "function":
+        return booleanLiteral(true);
+      default:
+        return lowered?.value ?? booleanLiteral(false);
+    }
+  }
+
+  nullish(lowered) {
+    if (lowered?.staticType === "null" || lowered?.staticType === "undefined") {
+      return booleanLiteral(true);
+    }
+    if (lowered?.staticType) return booleanLiteral(false);
+    return this.runtime.eq(lowered?.value ?? literal(""), literal(""));
   }
 
   compileFunctionJobs() {
@@ -1585,7 +1638,8 @@ export class JavaScriptToIRCompiler {
       type: "function",
       name: method.name,
       procedure: method.procedure,
-      returnVariable: method.returnVariable
+      returnVariable: method.returnVariable,
+      async: method.async
     };
     const context = this.makeContext(scope, {
       module,
@@ -1811,12 +1865,12 @@ export class JavaScriptToIRCompiler {
           ...test.prelude,
           alternate
             ? this.ir.statement("control_if_else", {
-              CONDITION: test.value,
+              CONDITION: this.truthy(test),
               SUBSTACK: consequent,
               SUBSTACK2: alternate
             })
             : this.ir.statement("control_if", {
-              CONDITION: test.value,
+              CONDITION: this.truthy(test),
               SUBSTACK: consequent
             })
         ];
@@ -1830,19 +1884,21 @@ export class JavaScriptToIRCompiler {
       case "ForOfStatement":
         return this.compileForOf(node, context);
       case "DoWhileStatement":
-        this.diagnostics.warn("do...while は要求どおり生成せず、本体を一度だけ実行します", node, context.module.path);
-        return this.compileStatement(node.body, context);
+        return this.compileDoWhile(node, context);
       case "BreakStatement":
-        if (!context.loopControl) {
-          this.diagnostics.error("break の対象ループがありません", node, context.module.path);
-          return [];
+        if (context.loopControl) {
+          return [
+            ...(context.loopControl.breakVariable
+              ? [this.ir.setVariable(context.loopControl.breakVariable, literal(1))]
+              : []),
+            this.ir.statement("control_stop", {}, {STOP_OPTION: "this script"})
+          ];
         }
-        return [
-          ...(context.loopControl.breakVariable
-            ? [this.ir.setVariable(context.loopControl.breakVariable, literal(1))]
-            : []),
-          this.ir.statement("control_stop", {}, {STOP_OPTION: "this script"})
-        ];
+        if (context.switchControl) {
+          return [this.ir.statement("control_stop", {}, {STOP_OPTION: "this script"})];
+        }
+        this.diagnostics.error("break の対象ループまたは switch がありません", node, context.module.path);
+        return [];
       case "ContinueStatement":
         if (!context.loopControl) {
           this.diagnostics.error("continue の対象ループがありません", node, context.module.path);
@@ -1945,14 +2001,15 @@ export class JavaScriptToIRCompiler {
   loopCondition(node, context) {
     if (!node) return {before: [], condition: booleanLiteral(true), refresh: []};
     const lowered = this.compileExpression(node, context);
+    const condition = this.truthy(lowered);
     if (!lowered.prelude.length) {
-      return {before: [], condition: lowered.value, refresh: []};
+      return {before: [], condition, refresh: []};
     }
     const temp = this.makeTemp(context, "loop_condition");
     return {
-      before: [...lowered.prelude, this.ir.setVariable(temp, lowered.value)],
+      before: [...lowered.prelude, this.ir.setVariable(temp, condition)],
       condition: this.ir.variableExpression(temp),
-      refresh: [...lowered.prelude, this.ir.setVariable(temp, lowered.value)]
+      refresh: [...lowered.prelude, this.ir.setVariable(temp, condition)]
     };
   }
 
@@ -1976,6 +2033,38 @@ export class JavaScriptToIRCompiler {
       this.ir.statement("control_repeat_until", {
         CONDITION: this.breakCondition(condition.condition, loop.breakVariable),
         SUBSTACK: iteration
+      })
+    ];
+  }
+
+  compileDoWhile(node, context) {
+    const loop = this.loopBody(node.body, context, "do_while");
+    const test = this.compileExpression(node.test, context);
+    const condition = this.makeTemp(context, "do_while_condition");
+    const refresh = [
+      ...test.prelude,
+      this.ir.setVariable(condition, this.truthy(test))
+    ];
+    const guardedRefresh = loop.breakVariable
+      ? [this.ir.statement("control_if", {
+        CONDITION: this.runtime.not(
+          this.runtime.eq(
+            this.ir.variableExpression(loop.breakVariable),
+            literal(1)
+          )
+        ),
+        SUBSTACK: refresh
+      })]
+      : refresh;
+    return [
+      ...loop.before,
+      this.ir.setVariable(condition, booleanLiteral(true)),
+      this.ir.statement("control_repeat_until", {
+        CONDITION: this.breakCondition(
+          this.ir.variableExpression(condition),
+          loop.breakVariable
+        ),
+        SUBSTACK: [...loop.iteration, ...guardedRefresh]
       })
     ];
   }
@@ -2163,44 +2252,92 @@ export class JavaScriptToIRCompiler {
   compileSwitch(node, context) {
     const discriminant = this.compileExpression(node.discriminant, context);
     const value = this.makeTemp(context, "switch_value");
-    let defaultBody = [];
-    const cases = [];
-    for (const switchCase of node.cases) {
-      const consequent = [];
-      for (const statement of switchCase.consequent) {
-        if (statement.type === "BreakStatement") break;
-        consequent.push(...this.compileStatement(statement, context));
+    const switchId = ++this.loopCounter;
+    const start = this.ir.variable(
+      `control:switch:${switchId}:start`,
+      `__js_switch_${switchId}_start`,
+      {kind: "control", internal: true, initial: 0}
+    );
+    const procedure = this.ir.procedure(
+      `control:switch:${switchId}:body`,
+      `__js_switch_${switchId}_body`,
+      [],
+      {
+        generated: true,
+        warp: context.functionBinding?.procedure?.warp !== false
       }
+    );
+    const scope = context.scope.child(`switch${switchId}`, "function");
+    const switchContext = this.contextWith(context, {
+      scope,
+      loopControl: null,
+      switchControl: {procedure}
+    });
+    this.predeclareBlock(
+      node.cases.flatMap(switchCase => switchCase.consequent),
+      scope,
+      switchContext
+    );
+
+    const body = [this.ir.setVariable(start, literal(0))];
+    let defaultIndex = node.cases.length;
+    node.cases.forEach((switchCase, index) => {
       if (switchCase.test === null) {
-        defaultBody = consequent;
-      } else {
-        const test = this.compileExpression(switchCase.test, context);
-        cases.push({test, consequent});
+        defaultIndex = index;
+        return;
       }
-    }
-    let chain = defaultBody;
-    for (let index = cases.length - 1; index >= 0; index -= 1) {
-      const current = cases[index];
-      chain = [
-        ...current.test.prelude,
-        this.ir.statement("control_if_else", {
-          CONDITION: this.runtime.eq(this.ir.variableExpression(value), current.test.value),
-          SUBSTACK: current.consequent,
-          SUBSTACK2: chain
-        })
-      ];
-    }
+      const test = this.compileExpression(switchCase.test, switchContext);
+      const matches = this.strictEquals({
+        left: this.ir.variableExpression(value),
+        right: test.value,
+        leftType: discriminant.staticType,
+        rightType: test.staticType ?? staticExpressionType(switchCase.test)
+      });
+      body.push(this.ir.statement("control_if", {
+        CONDITION: this.runtime.eq(this.ir.variableExpression(start), literal(0)),
+        SUBSTACK: [
+          ...test.prelude,
+          this.ir.statement("control_if", {
+            CONDITION: matches,
+            SUBSTACK: [this.ir.setVariable(start, literal(index + 1))]
+          })
+        ]
+      }));
+    });
+    body.push(this.ir.statement("control_if", {
+      CONDITION: this.runtime.eq(this.ir.variableExpression(start), literal(0)),
+      SUBSTACK: [this.ir.setVariable(
+        start,
+        defaultIndex < node.cases.length
+          ? literal(defaultIndex + 1)
+          : literal(node.cases.length + 1)
+      )]
+    }));
+    node.cases.forEach((switchCase, index) => {
+      const consequent = this.compileStatements(
+        switchCase.consequent,
+        switchContext
+      );
+      if (!consequent.length) return;
+      body.push(this.ir.statement("control_if", {
+        CONDITION: this.runtime.not(
+          this.runtime.gt(
+            this.ir.variableExpression(start),
+            literal(index + 1)
+          )
+        ),
+        SUBSTACK: consequent
+      }));
+    });
+    procedure.body = body;
     return [
       ...discriminant.prelude,
       this.ir.setVariable(value, discriminant.value),
-      ...chain
+      this.ir.call(procedure)
     ];
   }
 
   compileTry(node, context) {
-    if (node.finalizer) {
-      this.diagnostics.warn("finally は要求どおり生成しません", node.finalizer, context.module.path);
-    }
     const errorState = this.runtime.ensureErrorState();
     const tryId = ++this.tryCounter;
     const procedure = this.ir.procedure(
@@ -2248,6 +2385,9 @@ export class JavaScriptToIRCompiler {
         SUBSTACK: catchBody
       }));
     }
+    if (node.finalizer) {
+      body.push(...this.compileStatement(node.finalizer, context));
+    }
     return body;
   }
 
@@ -2293,7 +2433,8 @@ export class JavaScriptToIRCompiler {
             node.value ?? "",
             typeof node.value === "number" ? "number" :
               typeof node.value === "boolean" ? "boolean" : "text"
-          )
+          ),
+          staticType: node.value === null ? "null" : typeof node.value
         };
       case "Identifier":
         return this.compileIdentifier(node, context);
@@ -2347,9 +2488,16 @@ export class JavaScriptToIRCompiler {
       case "TemplateLiteral":
         return this.compileTemplate(node, context);
       case "AwaitExpression":
+        if (!context.functionBinding?.async) {
+          this.diagnostics.error(
+            "await は async function 内でのみ使用できます",
+            node,
+            context.module.path
+          );
+        }
         return this.compileExpression(node.argument, context);
       case "ChainExpression":
-        return this.compileExpression(node.expression, context);
+        return this.compileOptionalChain(node.expression, context);
       case "FunctionExpression":
       case "ArrowFunctionExpression":
       case "ClassExpression":
@@ -2361,22 +2509,161 @@ export class JavaScriptToIRCompiler {
     }
   }
 
+  compileOptionalChain(node, context) {
+    if (node.type === "CallExpression") {
+      return this.compileOptionalCall(node, context);
+    }
+    if (node.type !== "MemberExpression") {
+      this.diagnostics.error(
+        `未対応の optional chain: ${node.type}`,
+        node,
+        context.module.path
+      );
+      return {prelude: [], value: literal(""), staticType: "undefined"};
+    }
+    const object = node.object.type === "MemberExpression"
+      ? this.compileOptionalChain(node.object, context)
+      : this.compileExpression(node.object, context);
+    const property = node.computed
+      ? this.compileExpression(node.property, context)
+      : {prelude: [], value: literal(node.property.name)};
+    const active = this.makeTemp(context, "optional_active");
+    const result = this.makeTemp(context, "optional_result");
+    let condition = object.chainActive ?? booleanLiteral(true);
+    if (node.optional) {
+      condition = this.runtime.and(
+        condition,
+        this.runtime.not(this.nullish(object))
+      );
+    }
+    const target = this.makeMemberTarget(
+      node,
+      {...object, prelude: []},
+      property
+    );
+    const read = this.compileMemberTarget(target, context, propertyName(node));
+    return {
+      prelude: [
+        ...object.prelude,
+        this.ir.setVariable(active, condition),
+        this.ir.setVariable(result, literal("")),
+        this.ir.statement("control_if", {
+          CONDITION: this.ir.variableExpression(active),
+          SUBSTACK: [
+            ...read.prelude,
+            this.ir.setVariable(result, read.value)
+          ]
+        })
+      ],
+      value: this.ir.variableExpression(result),
+      chainActive: this.ir.variableExpression(active),
+      staticType: null
+    };
+  }
+
+  compileOptionalCall(node, context) {
+    if (
+      node.callee.type !== "MemberExpression" ||
+      node.optional ||
+      !propertyName(node.callee)
+    ) {
+      this.diagnostics.error(
+        "関数値に対する optional call は未対応です",
+        node,
+        context.module.path
+      );
+      return {prelude: [], value: literal(""), staticType: "undefined"};
+    }
+    const memberName = propertyName(node.callee);
+    const object = node.callee.object.type === "MemberExpression"
+      ? this.compileOptionalChain(node.callee.object, context)
+      : this.compileExpression(node.callee.object, context);
+    let condition = object.chainActive ?? booleanLiteral(true);
+    if (node.callee.optional) {
+      condition = this.runtime.and(
+        condition,
+        this.runtime.not(this.nullish(object))
+      );
+    }
+    const args = this.lowerArguments(node.arguments, context);
+    let call;
+    if (object.staticClassInfo) {
+      const method = this.lookupInstanceMethod(
+        object.staticClassInfo,
+        memberName
+      );
+      if (!method) {
+        this.diagnostics.error(
+          `method ${memberName} が見つかりません`,
+          node,
+          context.module.path
+        );
+        return {prelude: object.prelude, value: literal("")};
+      }
+      call = this.callProcedure(
+        method.procedure,
+        method.returnVariable,
+        [object.value, ...args.values],
+        context,
+        `optional_${memberName}`
+      );
+    } else {
+      const dispatcher = this.ensureDispatcher(
+        memberName,
+        args.values.length
+      );
+      call = this.callProcedure(
+        dispatcher.procedure,
+        dispatcher.returnVariable,
+        [object.value, ...args.values],
+        context,
+        `optional_${memberName}`
+      );
+    }
+    const active = this.makeTemp(context, "optional_call_active");
+    const result = this.makeTemp(context, "optional_call_result");
+    return {
+      prelude: [
+        ...object.prelude,
+        this.ir.setVariable(active, condition),
+        this.ir.setVariable(result, literal("")),
+        this.ir.statement("control_if", {
+          CONDITION: this.ir.variableExpression(active),
+          SUBSTACK: [
+            ...args.prelude,
+            ...call.prelude,
+            this.ir.setVariable(result, call.value)
+          ]
+        })
+      ],
+      value: this.ir.variableExpression(result),
+      chainActive: this.ir.variableExpression(active),
+      staticType: null
+    };
+  }
+
   compileIdentifier(node, context) {
-    if (node.name === "undefined" || node.name === "NaN") {
-      return {prelude: [], value: literal("")};
+    if (node.name === "undefined") {
+      return {prelude: [], value: literal(""), staticType: "undefined"};
+    }
+    if (node.name === "NaN") {
+      return {prelude: [], value: literal(""), staticType: "number"};
     }
     if (node.name === "Infinity") {
       return {
         prelude: [],
-        value: this.runtime.div(literal(1), literal(0))
+        value: this.runtime.div(literal(1), literal(0)),
+        staticType: "number"
       };
     }
     const binding = this.resolveIdentifier(node.name, context, node);
     if (!binding) return {prelude: [], value: literal("")};
     if (binding.type === "variable") {
+      const value = this.ir.variableExpression(binding.variable);
+      if (binding.staticType) value.staticType = binding.staticType;
       return {
         prelude: [],
-        value: this.ir.variableExpression(binding.variable),
+        value,
         staticObjectShape: binding.staticObjectShape ?? null,
         staticClassInfo: binding.staticClassInfo ?? null,
         staticType: binding.staticType ?? null,
@@ -2448,7 +2735,8 @@ export class JavaScriptToIRCompiler {
           prelude: object.prelude,
           value: literal(
             this.isClassOrSubclass(object.staticClassInfo, binding.classInfo) ? 1 : 0
-          )
+          ),
+          staticType: "boolean"
         };
       }
       const call = this.callRuntime(
@@ -2457,7 +2745,11 @@ export class JavaScriptToIRCompiler {
         context,
         "instanceof"
       );
-      return {prelude: [...object.prelude, ...call.prelude], value: call.value};
+      return {
+        prelude: [...object.prelude, ...call.prelude],
+        value: call.value,
+        staticType: "boolean"
+      };
     }
     if (node.operator === "in") {
       const key = this.compileExpression(node.left, context);
@@ -2470,22 +2762,32 @@ export class JavaScriptToIRCompiler {
       );
       return {
         prelude: [...key.prelude, ...object.prelude, ...get.prelude],
-        value: this.runtime.not(this.runtime.eq(get.value, literal("")))
+        value: this.runtime.not(this.runtime.eq(get.value, literal(""))),
+        staticType: "boolean"
       };
     }
     const pair = this.lowerPair(node.left, node.right, context);
-    if (node.operator === "+") {
-      const concatenate = (
-        (node.left.type === "Literal" && typeof node.left.value === "string") ||
-        (node.right.type === "Literal" && typeof node.right.value === "string") ||
-        node.left.type === "TemplateLiteral" ||
-        node.right.type === "TemplateLiteral"
+    if (["&", "|", "^", "<<", ">>", ">>>"].includes(node.operator)) {
+      const call = this.callRuntime(
+        this.runtime.ensureBitwise(node.operator),
+        [pair.left, pair.right],
+        context,
+        "bitwise"
       );
+      return {
+        prelude: [...pair.prelude, ...call.prelude],
+        value: call.value,
+        staticType: "number"
+      };
+    }
+    if (node.operator === "+") {
+      const concatenate = pair.leftType === "string" || pair.rightType === "string";
       return {
         prelude: pair.prelude,
         value: concatenate
           ? this.ir.expression("operator_join", {STRING1: pair.left, STRING2: pair.right})
-          : this.runtime.add(pair.left, pair.right)
+          : this.runtime.add(pair.left, pair.right),
+        staticType: concatenate ? "string" : "number"
       };
     }
     if (node.operator === "**") {
@@ -2494,32 +2796,37 @@ export class JavaScriptToIRCompiler {
         value: this.runtime.math(
           "e ^",
           this.runtime.mul(this.runtime.math("ln", pair.left), pair.right)
-        )
+        ),
+        staticType: "number"
       };
     }
     if (node.operator === "<=") {
       return {
         prelude: pair.prelude,
-        value: this.runtime.not(this.runtime.gt(pair.left, pair.right))
+        value: this.runtime.not(this.runtime.gt(pair.left, pair.right)),
+        staticType: "boolean"
       };
     }
     if (node.operator === ">=") {
       return {
         prelude: pair.prelude,
-        value: this.runtime.not(this.runtime.lt(pair.left, pair.right))
+        value: this.runtime.not(this.runtime.lt(pair.left, pair.right)),
+        staticType: "boolean"
       };
     }
     if (node.operator === "===" || node.operator === "!==") {
       const equals = this.strictEquals(pair);
       return {
         prelude: pair.prelude,
-        value: node.operator === "!==" ? this.runtime.not(equals) : equals
+        value: node.operator === "!==" ? this.runtime.not(equals) : equals,
+        staticType: "boolean"
       };
     }
     if (node.operator === "!=") {
       return {
         prelude: pair.prelude,
-        value: this.runtime.not(this.runtime.eq(pair.left, pair.right))
+        value: this.runtime.not(this.runtime.eq(pair.left, pair.right)),
+        staticType: "boolean"
       };
     }
     const mapping = BINARY_OPS[node.operator];
@@ -2532,38 +2839,45 @@ export class JavaScriptToIRCompiler {
       value: this.ir.expression(mapping[0], {
         [mapping[1]]: pair.left,
         [mapping[2]]: pair.right
-      })
+      }),
+      staticType: [">", "<", "=="].includes(node.operator) ? "boolean" : "number"
     };
   }
 
   compileLogical(node, context) {
     const left = this.compileExpression(node.left, context);
     const right = this.compileExpression(node.right, context);
-    const opcode = node.operator === "&&" ? "operator_and" : "operator_or";
-    if (!right.prelude.length) {
-      return {
-        prelude: [...left.prelude],
-        value: this.ir.expression(opcode, {
-          OPERAND1: left.value,
-          OPERAND2: right.value
-        })
-      };
-    }
     const temp = this.makeTemp(context, "logical");
-    const branch = node.operator === "&&"
-      ? this.ir.statement("control_if_else", {
-        CONDITION: left.value,
-        SUBSTACK: [...right.prelude, this.ir.setVariable(temp, right.value)],
-        SUBSTACK2: [this.ir.setVariable(temp, booleanLiteral(false))]
-      })
-      : this.ir.statement("control_if_else", {
-        CONDITION: left.value,
-        SUBSTACK: [this.ir.setVariable(temp, booleanLiteral(true))],
-        SUBSTACK2: [...right.prelude, this.ir.setVariable(temp, right.value)]
-      });
+    let condition;
+    let consequent;
+    let alternate;
+    if (node.operator === "&&") {
+      condition = this.truthy(left);
+      consequent = [...right.prelude, this.ir.setVariable(temp, right.value)];
+      alternate = [this.ir.setVariable(temp, left.value)];
+    } else if (node.operator === "||") {
+      condition = this.truthy(left);
+      consequent = [this.ir.setVariable(temp, left.value)];
+      alternate = [...right.prelude, this.ir.setVariable(temp, right.value)];
+    } else if (node.operator === "??") {
+      condition = this.nullish(left);
+      consequent = [...right.prelude, this.ir.setVariable(temp, right.value)];
+      alternate = [this.ir.setVariable(temp, left.value)];
+    } else {
+      this.diagnostics.error(`未対応の論理演算子: ${node.operator}`, node, context.module.path);
+      return {prelude: [...left.prelude], value: left.value};
+    }
     return {
-      prelude: [...left.prelude, branch],
-      value: this.ir.variableExpression(temp)
+      prelude: [
+        ...left.prelude,
+        this.ir.statement("control_if_else", {
+          CONDITION: condition,
+          SUBSTACK: consequent,
+          SUBSTACK2: alternate
+        })
+      ],
+      value: this.ir.variableExpression(temp),
+      staticType: left.staticType === right.staticType ? left.staticType : null
     };
   }
 
@@ -2616,29 +2930,57 @@ export class JavaScriptToIRCompiler {
     const argument = this.compileExpression(node.argument, context);
     switch (node.operator) {
       case "!":
-        return {prelude: argument.prelude, value: this.runtime.not(argument.value)};
+        return {
+          prelude: argument.prelude,
+          value: this.runtime.not(this.truthy(argument)),
+          staticType: "boolean"
+        };
       case "-":
-        return {prelude: argument.prelude, value: this.runtime.sub(literal(0), argument.value)};
+        return {
+          prelude: argument.prelude,
+          value: this.runtime.sub(literal(0), argument.value),
+          staticType: "number"
+        };
       case "+":
-        return {prelude: argument.prelude, value: this.runtime.add(literal(0), argument.value)};
+        return {
+          prelude: argument.prelude,
+          value: this.runtime.add(literal(0), argument.value),
+          staticType: "number"
+        };
       case "void":
-        return {prelude: argument.prelude, value: literal("")};
+        return {prelude: argument.prelude, value: literal(""), staticType: "undefined"};
       case "typeof": {
-        let type = "number";
-        if (node.argument.type === "Literal") type = typeof node.argument.value;
+        let type = argument.staticType ?? "undefined";
+        if (type === "null") type = "object";
+        if (type === "array") type = "object";
         else {
           const binding = node.argument.type === "Identifier"
             ? context.scope.lookup(node.argument.name)
             : null;
           if (binding?.type === "function") type = "function";
           else if (binding?.type === "class") type = "function";
-          else if (!binding) type = "undefined";
+          else if (binding?.type === "variable" && binding.staticType) {
+            type = binding.staticType === "array" ? "object" : binding.staticType;
+          } else if (!binding && node.argument.type === "Identifier") {
+            type = "undefined";
+          }
         }
-        return {prelude: argument.prelude, value: literal(type)};
+        return {prelude: argument.prelude, value: literal(type), staticType: "string"};
       }
       case "~":
-        this.diagnostics.error("bitwise NOT は未対応です", node, context.module.path);
-        return {prelude: argument.prelude, value: literal(0)};
+        {
+          const call = this.callRuntime(
+            this.runtime.ensureBitwise("^"),
+            [argument.value, literal(-1)],
+            context,
+            "bitwise_not"
+          );
+          return {
+            prelude: [...argument.prelude, ...call.prelude],
+            value: call.value,
+            staticType: "number"
+          };
+        }
       default:
         this.diagnostics.error(`未対応の単項演算子: ${node.operator}`, node, context.module.path);
         return {prelude: argument.prelude, value: literal(0)};
@@ -2762,18 +3104,55 @@ export class JavaScriptToIRCompiler {
         if (binding.kind === "const") {
           this.diagnostics.error(`const ${binding.name} には再代入できません`, node, context.module.path);
         }
-        const right = this.compileExpression(node.right, context);
-        const value = node.operator === "="
-          ? right.value
-          : this.combineAssignment(
-            assignmentOperator(node.operator),
-            this.ir.variableExpression(binding.variable),
-            right.value,
+        if (["&&=", "||=", "??="].includes(node.operator)) {
+          return this.compileLogicalVariableAssignment(
+            binding,
             node,
             context
           );
+        }
+        const right = this.compileExpression(node.right, context);
+        if (node.operator === "=") {
+          binding.staticType = right.staticType ?? binding.staticType;
+          binding.staticArrayElementType =
+            right.staticArrayElementType ??
+            binding.staticArrayElementType;
+          binding.staticObjectShape =
+            right.staticObjectShape ??
+            binding.staticObjectShape;
+          binding.staticClassInfo =
+            right.staticClassInfo ??
+            binding.staticClassInfo;
+        }
+        let value = right.value;
+        let operationPrelude = [];
+        const operator = assignmentOperator(node.operator);
+        if (["&", "|", "^", "<<", ">>", ">>>"].includes(operator)) {
+          const call = this.callRuntime(
+            this.runtime.ensureBitwise(operator),
+            [this.ir.variableExpression(binding.variable), right.value],
+            context,
+            "bitwise_assignment"
+          );
+          operationPrelude = call.prelude;
+          value = call.value;
+        } else if (node.operator !== "=") {
+          value = this.combineAssignment(
+            operator,
+            this.ir.variableExpression(binding.variable),
+            right.value,
+            node,
+            context,
+            binding.staticType,
+            right.staticType
+          );
+        }
         return {
-          prelude: [...right.prelude, this.ir.setVariable(binding.variable, value)],
+          prelude: [
+            ...right.prelude,
+            ...operationPrelude,
+            this.ir.setVariable(binding.variable, value)
+          ],
           value: this.ir.variableExpression(binding.variable)
         };
       }
@@ -2822,15 +3201,31 @@ export class JavaScriptToIRCompiler {
         }
       }
       const right = this.compileExpression(node.right, context);
-      const value = node.operator === "="
-        ? right.value
-        : this.combineAssignment(
-          assignmentOperator(node.operator),
+      const operator = assignmentOperator(node.operator);
+      let value = right.value;
+      let operationPrelude = [];
+      if (["&", "|", "^", "<<", ">>", ">>>"].includes(operator)) {
+        const call = this.callRuntime(
+          this.runtime.ensureBitwise(operator),
+          [current, right.value],
+          context,
+          "bitwise_member_assignment"
+        );
+        operationPrelude = call.prelude;
+        value = call.value;
+      } else if (node.operator !== "=") {
+        value = this.combineAssignment(
+          operator,
           current,
           right.value,
           node,
-          context
+          context,
+          target.staticPropertyType ??
+            target.staticArrayElementType ??
+            target.staticDynamicPropertyType,
+          right.staticType
         );
+      }
       const temp = this.makeTemp(context, "assigned_value");
       let setStatement;
       if (target.staticSlot !== null) {
@@ -2871,6 +3266,7 @@ export class JavaScriptToIRCompiler {
           ...target.prelude,
           ...getPrelude,
           ...right.prelude,
+          ...operationPrelude,
           this.ir.setVariable(temp, value),
           setStatement
         ],
@@ -2879,6 +3275,42 @@ export class JavaScriptToIRCompiler {
     }
     this.diagnostics.error("代入の左辺が未対応です", node.left, context.module.path);
     return this.compileExpression(node.right, context);
+  }
+
+  compileLogicalVariableAssignment(binding, node, context) {
+    const current = {
+      prelude: [],
+      value: this.ir.variableExpression(binding.variable),
+      staticType: binding.staticType ?? null
+    };
+    const right = this.compileExpression(node.right, context);
+    const assign = [
+      ...right.prelude,
+      this.ir.setVariable(binding.variable, right.value)
+    ];
+    let condition;
+    if (node.operator === "&&=") condition = this.truthy(current);
+    else if (node.operator === "||=") {
+      condition = this.runtime.not(this.truthy(current));
+    } else {
+      condition = this.nullish(current);
+    }
+    if (
+      binding.staticType === "null" ||
+      binding.staticType === "undefined"
+    ) {
+      binding.staticType = right.staticType ?? binding.staticType;
+    } else if (right.staticType && right.staticType !== binding.staticType) {
+      binding.staticType = null;
+    }
+    return {
+      prelude: [this.ir.statement("control_if", {
+        CONDITION: condition,
+        SUBSTACK: assign
+      })],
+      value: this.ir.variableExpression(binding.variable),
+      staticType: binding.staticType ?? null
+    };
   }
 
   compileWithAssignment(binding, node, context) {
@@ -2913,7 +3345,15 @@ export class JavaScriptToIRCompiler {
     return {prelude, value: this.ir.variableExpression(temp)};
   }
 
-  combineAssignment(operator, left, right, node, context) {
+  combineAssignment(
+    operator,
+    left,
+    right,
+    node,
+    context,
+    leftType = null,
+    rightType = null
+  ) {
     const fake = {
       type: "BinaryExpression",
       operator,
@@ -2921,7 +3361,11 @@ export class JavaScriptToIRCompiler {
       right: {type: "Literal", value: 0},
       loc: node.loc
     };
-    if (operator === "+") return this.runtime.add(left, right);
+    if (operator === "+") {
+      return leftType === "string" || rightType === "string"
+        ? this.ir.expression("operator_join", {STRING1: left, STRING2: right})
+        : this.runtime.add(left, right);
+    }
     if (operator === "-") return this.runtime.sub(left, right);
     if (operator === "*") return this.runtime.mul(left, right);
     if (operator === "/") return this.runtime.div(left, right);
@@ -2942,12 +3386,15 @@ export class JavaScriptToIRCompiler {
       prelude: [
         ...test.prelude,
         this.ir.statement("control_if_else", {
-          CONDITION: test.value,
+          CONDITION: this.truthy(test),
           SUBSTACK: [...consequent.prelude, this.ir.setVariable(temp, consequent.value)],
           SUBSTACK2: [...alternate.prelude, this.ir.setVariable(temp, alternate.value)]
         })
       ],
-      value: this.ir.variableExpression(temp)
+      value: this.ir.variableExpression(temp),
+      staticType: consequent.staticType === alternate.staticType
+        ? consequent.staticType
+        : null
     };
   }
 
@@ -3103,6 +3550,27 @@ export class JavaScriptToIRCompiler {
         return {prelude: [...args.prelude, ...call.prelude], value: call.value};
       }
     }
+    const receiverBinding = node.callee.object.type === "Identifier"
+      ? context.scope.lookup(node.callee.object.name)
+      : null;
+    const receiverType =
+      receiverBinding?.staticType ??
+      staticExpressionType(node.callee.object);
+    if (receiverType === "array" && memberName === "push") {
+      return this.compileArrayPush(
+        node.callee.object,
+        node.arguments,
+        context
+      );
+    }
+    if (receiverType === "array" && memberName) {
+      this.diagnostics.error(
+        `未対応の Array method: ${memberName}`,
+        node,
+        context.module.path
+      );
+      return {prelude: [], value: literal("")};
+    }
     if (memberName === "charAt") {
       const object = this.compileExpression(node.callee.object, context);
       const index = this.lowerArguments(node.arguments, context);
@@ -3154,6 +3622,43 @@ export class JavaScriptToIRCompiler {
     return {
       prelude: [...object.prelude, ...args.prelude, ...call.prelude],
       value: call.value
+    };
+  }
+
+  compileArrayPush(objectNode, argumentNodes, context) {
+    const object = this.compileExpression(objectNode, context);
+    const args = this.lowerArguments(argumentNodes, context);
+    const length = this.callRuntime(
+      this.runtime.ensureArrayLengthGet(),
+      [object.value],
+      context,
+      "array_push_length"
+    );
+    const originalLength = this.makeTemp(context, "array_push_start");
+    const set = this.runtime.ensureArraySet();
+    const prelude = [
+      ...object.prelude,
+      ...args.prelude,
+      ...length.prelude,
+      this.ir.setVariable(originalLength, length.value)
+    ];
+    args.values.forEach((value, index) => {
+      prelude.push(this.ir.call(set.procedure, [
+        object.value,
+        this.runtime.add(
+          this.ir.variableExpression(originalLength),
+          literal(index)
+        ),
+        value
+      ]));
+    });
+    return {
+      prelude,
+      value: this.runtime.add(
+        this.ir.variableExpression(originalLength),
+        literal(args.values.length)
+      ),
+      staticType: "number"
     };
   }
 
@@ -3357,7 +3862,13 @@ export class JavaScriptToIRCompiler {
           prelude: args.prelude,
           value: this.runtime.math(
             "sqrt",
-            this.runtime.add(this.runtime.mul(a, a), this.runtime.mul(b, b))
+            args.values.reduce(
+              (sum, value) => this.runtime.add(
+                sum,
+                this.runtime.mul(value, value)
+              ),
+              literal(0)
+            )
           )
         };
       case "log1p":
@@ -3486,6 +3997,10 @@ export class JavaScriptToIRCompiler {
     const property = node.computed
       ? this.compileExpression(node.property, context)
       : {prelude: [], value: literal(node.property.name)};
+    return this.makeMemberTarget(node, object, property);
+  }
+
+  makeMemberTarget(node, object, property) {
     const name = propertyName(node);
     const staticSlot = object.staticObjectShape && name !== null
       ? object.staticObjectShape.slots.get(name) ?? null
@@ -3523,62 +4038,7 @@ export class JavaScriptToIRCompiler {
     };
   }
 
-  compileMember(node, context) {
-    const name = propertyName(node);
-    if (
-      node.object.type === "Identifier" &&
-      node.object.name === "Math" &&
-      name &&
-      Object.hasOwn(MATH_CONSTANTS, name)
-    ) {
-      return {prelude: [], value: literal(MATH_CONSTANTS[name])};
-    }
-    if (node.object.type === "Identifier" && name) {
-      const binding = context.scope.lookup(node.object.name);
-      if (binding?.type === "namespace") {
-        const target = binding.exports.get(name);
-        if (!target) {
-          this.diagnostics.error(`${node.object.name}.${name} は export されていません`, node, context.module.path);
-          return {prelude: [], value: literal("")};
-        }
-        if (target.type === "variable") {
-          return {prelude: [], value: this.ir.variableExpression(target.variable)};
-        }
-        this.diagnostics.error("function/class 自体を値として扱うことはできません", node, context.module.path);
-        return {prelude: [], value: literal("")};
-      }
-    }
-    if (
-      name === "length" &&
-      (
-        node.object.type === "Literal" && typeof node.object.value === "string" ||
-        node.object.type === "TemplateLiteral"
-      )
-    ) {
-      const object = this.compileExpression(node.object, context);
-      return {
-        prelude: object.prelude,
-        value: this.ir.expression("operator_length", {STRING: object.value})
-      };
-    }
-    const objectBinding = node.object.type === "Identifier"
-      ? context.scope.lookup(node.object.name)
-      : null;
-    const knownString = (
-      node.object.type === "Literal" && typeof node.object.value === "string"
-    ) || node.object.type === "TemplateLiteral" || objectBinding?.staticType === "string";
-    if (node.computed && knownString) {
-      const object = this.compileExpression(node.object, context);
-      const index = this.compileExpression(node.property, context);
-      return {
-        prelude: [...object.prelude, ...index.prelude],
-        value: this.ir.expression("operator_letter_of", {
-          LETTER: this.runtime.add(index.value, literal(1)),
-          STRING: object.value
-        })
-      };
-    }
-    const target = this.compileMemberParts(node, context);
+  compileMemberTarget(target, context, name = null) {
     if (target.staticSlot !== null) {
       const value = this.makeTemp(context, "static_property");
       return {
@@ -3602,7 +4062,8 @@ export class JavaScriptToIRCompiler {
       );
       return {
         prelude: [...target.prelude, ...length.prelude],
-        value: length.value
+        value: length.value,
+        staticType: "number"
       };
     }
     if (target.staticArrayElement) {
@@ -3641,6 +4102,74 @@ export class JavaScriptToIRCompiler {
       prelude: [...target.prelude, ...get.prelude],
       value: get.value
     };
+  }
+
+  compileMember(node, context) {
+    const name = propertyName(node);
+    if (
+      node.object.type === "Identifier" &&
+      node.object.name === "Math" &&
+      name &&
+      Object.hasOwn(MATH_CONSTANTS, name)
+    ) {
+      return {prelude: [], value: literal(MATH_CONSTANTS[name])};
+    }
+    if (node.object.type === "Identifier" && name) {
+      const binding = context.scope.lookup(node.object.name);
+      if (binding?.type === "namespace") {
+        const target = binding.exports.get(name);
+        if (!target) {
+          this.diagnostics.error(`${node.object.name}.${name} は export されていません`, node, context.module.path);
+          return {prelude: [], value: literal("")};
+        }
+        if (target.type === "variable") {
+          return {prelude: [], value: this.ir.variableExpression(target.variable)};
+        }
+        this.diagnostics.error("function/class 自体を値として扱うことはできません", node, context.module.path);
+        return {prelude: [], value: literal("")};
+      }
+    }
+    if (
+      name === "length" &&
+      (
+        node.object.type === "Literal" && typeof node.object.value === "string" ||
+        node.object.type === "TemplateLiteral"
+      )
+    ) {
+      const object = this.compileExpression(node.object, context);
+      return {
+        prelude: object.prelude,
+        value: this.ir.expression("operator_length", {STRING: object.value}),
+        staticType: "number"
+      };
+    }
+    const objectBinding = node.object.type === "Identifier"
+      ? context.scope.lookup(node.object.name)
+      : null;
+    const knownString = (
+      node.object.type === "Literal" && typeof node.object.value === "string"
+    ) || node.object.type === "TemplateLiteral" || objectBinding?.staticType === "string";
+    if (name === "length" && knownString) {
+      const object = this.compileExpression(node.object, context);
+      return {
+        prelude: object.prelude,
+        value: this.ir.expression("operator_length", {STRING: object.value}),
+        staticType: "number"
+      };
+    }
+    if (node.computed && knownString) {
+      const object = this.compileExpression(node.object, context);
+      const index = this.compileExpression(node.property, context);
+      return {
+        prelude: [...object.prelude, ...index.prelude],
+        value: this.ir.expression("operator_letter_of", {
+          LETTER: this.runtime.add(index.value, literal(1)),
+          STRING: object.value
+        })
+      };
+    }
+    const target = this.compileMemberParts(node, context);
+    return this.compileMemberTarget(target, context, name);
   }
 
   compileArray(node, context) {
@@ -3808,7 +4337,7 @@ export class JavaScriptToIRCompiler {
         });
       }
     });
-    return {prelude, value};
+    return {prelude, value, staticType: "string"};
   }
 
   classDepth(info) {

@@ -1373,4 +1373,162 @@ export class RuntimeLibrary {
     ];
     return helper;
   }
+
+  ensureBitwise(operator) {
+    const key = `bitwise:${operator}`;
+    if (this.helpers.has(key)) return this.helpers.get(key);
+    const helper = this.makeReturnProcedure(
+      `runtime:${key}`,
+      `__js_bitwise_${operator
+        .replace(">>>", "ushr")
+        .replace(">>", "shr")
+        .replace("<<", "shl")
+        .replace("&", "and")
+        .replace("|", "or")
+        .replace("^", "xor")}`,
+      [{name: "left"}, {name: "right"}]
+    );
+    this.helpers.set(key, helper);
+    const left = this.ir.variable(
+      `runtime:${key}:left`,
+      `__js_${key}_left`,
+      {internal: true}
+    );
+    const right = this.ir.variable(
+      `runtime:${key}:right`,
+      `__js_${key}_right`,
+      {internal: true}
+    );
+    const result = this.ir.variable(
+      `runtime:${key}:result`,
+      `__js_${key}_result`,
+      {internal: true}
+    );
+    const normalize = value => this.mod(
+      this.math("floor", value),
+      literal(4294967296)
+    );
+    const normalizeVariable = variable => this.controlIf(
+      this.lt(this.variable(variable), literal(0)),
+      [this.set(
+        variable,
+        this.add(this.variable(variable), literal(4294967296))
+      )]
+    );
+    helper.procedure.body = [
+      this.set(left, normalize(this.argument(helper.procedure, 0))),
+      this.set(right, normalize(this.argument(helper.procedure, 1))),
+      normalizeVariable(left),
+      normalizeVariable(right)
+    ];
+
+    if (["<<", ">>", ">>>"].includes(operator)) {
+      const count = this.ir.variable(
+        `runtime:${key}:count`,
+        `__js_${key}_count`,
+        {internal: true}
+      );
+      const power = this.ir.variable(
+        `runtime:${key}:power`,
+        `__js_${key}_power`,
+        {internal: true}
+      );
+      helper.procedure.body.push(
+        this.set(count, this.mod(this.variable(right), literal(32))),
+        this.set(power, literal(1)),
+        this.stmt("control_repeat", {
+          TIMES: this.variable(count),
+          SUBSTACK: [
+            this.set(power, this.mul(this.variable(power), literal(2)))
+          ]
+        })
+      );
+      if (operator === "<<") {
+        helper.procedure.body.push(this.set(
+          result,
+          this.mod(
+            this.mul(this.variable(left), this.variable(power)),
+            literal(4294967296)
+          )
+        ));
+      } else if (operator === ">>>") {
+        helper.procedure.body.push(this.set(
+          result,
+          this.math(
+            "floor",
+            this.div(this.variable(left), this.variable(power))
+          )
+        ));
+      } else {
+        helper.procedure.body.push(
+          this.controlIf(
+            this.gt(this.variable(left), literal(2147483647)),
+            [this.set(
+              left,
+              this.sub(this.variable(left), literal(4294967296))
+            )]
+          ),
+          this.set(
+            result,
+            this.math(
+              "floor",
+              this.div(this.variable(left), this.variable(power))
+            )
+          )
+        );
+      }
+    } else {
+      const bit = this.ir.variable(
+        `runtime:${key}:bit`,
+        `__js_${key}_bit`,
+        {internal: true}
+      );
+      const place = this.ir.variable(
+        `runtime:${key}:place`,
+        `__js_${key}_place`,
+        {internal: true}
+      );
+      const leftBit = this.mod(
+        this.math("floor", this.div(this.variable(left), this.variable(place))),
+        literal(2)
+      );
+      const rightBit = this.mod(
+        this.math("floor", this.div(this.variable(right), this.variable(place))),
+        literal(2)
+      );
+      const selected = operator === "&"
+        ? this.and(this.eq(leftBit, literal(1)), this.eq(rightBit, literal(1)))
+        : operator === "|"
+          ? this.or(this.eq(leftBit, literal(1)), this.eq(rightBit, literal(1)))
+          : this.not(this.eq(leftBit, rightBit));
+      helper.procedure.body.push(
+        this.set(result, literal(0)),
+        this.set(bit, literal(0)),
+        this.set(place, literal(1)),
+        this.stmt("control_repeat", {
+          TIMES: literal(32),
+          SUBSTACK: [
+            this.controlIf(selected, [
+              this.change(result, this.variable(place))
+            ]),
+            this.change(bit, literal(1)),
+            this.set(place, this.mul(this.variable(place), literal(2)))
+          ]
+        })
+      );
+    }
+    if (operator !== ">>>") {
+      helper.procedure.body.push(this.controlIf(
+        this.gt(this.variable(result), literal(2147483647)),
+        [this.set(
+          result,
+          this.sub(this.variable(result), literal(4294967296))
+        )]
+      ));
+    }
+    helper.procedure.body.push(
+      this.set(helper.returnVariable, this.variable(result))
+    );
+    return helper;
+  }
 }

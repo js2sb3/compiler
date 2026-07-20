@@ -412,6 +412,110 @@ test("strict string equality preserves zeroes in whitespace tokenization", async
   ]);
 });
 
+test("logical, nullish, optional and typeof expressions preserve JavaScript values", async () => {
+  const result = await compileSource(`
+    say(0 || 5);
+    say("x" && 7);
+    say(0 ?? 5);
+    say(null ?? 5);
+    const text = "a";
+    say(text + 1);
+    say(typeof text);
+    say(null === undefined);
+    let sideEffect = 0;
+    null?.[sideEffect++];
+    say(sideEffect);
+    const zeroText = "0";
+    say(zeroText ? "truthy" : "falsey");
+    let assigned = 0;
+    assigned ||= 4;
+    assigned &&= 6;
+    assigned ??= 8;
+    say(assigned);
+    class OptionalValue {
+      plusOne(value) { return value + 1; }
+    }
+    const optionalValue = new OptionalValue();
+    say(optionalValue?.plusOne(8));
+    let callSideEffect = 0;
+    null?.plusOne(callSideEffect++);
+    say(callSideEffect);
+  `, {filename: "expression-semantics.js"});
+
+  const {output} = await runProject(result);
+  assert.deepEqual(output, [
+    "5", "7", "0", "5", "a1", "string",
+    "false", "0", "truthy", "6", "9", "0"
+  ]);
+});
+
+test("do while, switch fallthrough and finally preserve control-flow semantics", async () => {
+  const result = await compileSource(`
+    let i = 0;
+    do {
+      i++;
+    } while (i < 3);
+    say(i);
+
+    let value = 0;
+    switch (1) {
+      case 1:
+        value += 1;
+      case 2:
+        value += 2;
+        break;
+      default:
+        value = 99;
+    }
+    say(value);
+
+    try {
+      say("try");
+    } finally {
+      say("finally");
+    }
+  `, {filename: "control-flow-semantics.js"});
+
+  const {output} = await runProject(result);
+  assert.deepEqual(output, ["3", "3", "try", "finally"]);
+  assert.deepEqual(result.diagnostics, []);
+});
+
+test("Array push appends values and returns the new length", async () => {
+  const result = await compileSource(`
+    const values = [];
+    say(values.push(10));
+    say(values.push(20, 30));
+    say(values.length);
+    say(values[0]);
+    say(values[1]);
+    say(values[2]);
+  `, {filename: "array-push.js"});
+
+  const {output} = await runProject(result);
+  assert.deepEqual(output, ["1", "3", "3", "10", "20", "30"]);
+});
+
+test("32-bit bitwise operators preserve JavaScript integer semantics", async () => {
+  const result = await compileSource(`
+    say(1 << 2);
+    say(-1 >>> 1);
+    say(-8 >> 2);
+    say(5 & 3);
+    say(5 | 2);
+    say(5 ^ 1);
+    say(~0);
+    let shifted = 1;
+    shifted <<= 3;
+    say(shifted);
+  `, {filename: "bitwise.js"});
+
+  const {output} = await runProject(result);
+  assert.deepEqual(output, [
+    "4", "2147483647", "-2", "1", "7", "4", "-1", "8"
+  ]);
+});
+
 test("JavaScript index 0 maps correctly to Scratch list/string index 1", async () => {
   const result = await compileSource(`
     const text = "abc";
