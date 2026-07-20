@@ -94,6 +94,19 @@ const result = await compileSource("say(Math.sin(Math.PI / 2));");
 
 `import` は相対パスの `.js` / `.mjs` ファイルをコンパイル時に結合します。npm package、DOM、Node.js API を Scratch 上で再現するものではありません。
 
+## JavaScript 互換性
+
+対応構文では、`&&` / `||` がbooleanではなくoperand値を返すこと、`??` と
+optional chainingの短絡評価、文字列変数の `+` / `+=`、JavaScriptの
+truthiness、`do...while`、`switch` fall-through、通常完了時の `finally`、
+32-bit bitwise演算、`Array.prototype.push` を再現します。
+
+一方、このコンパイラはECMAScriptエンジンではありません。closure、
+generator、Promise、Proxy、Symbol、完全なprototype chain、DOM、Node.js API
+などはまだ対象外です。未対応構文は可能な限りソース位置付きエラーにし、
+近似動作を残す場合はwarningを返します。特に `async` / `await` はScratchの
+非warp procedureとして同期的に実行され、Promiseは生成しません。
+
 ### Canvas 2D ピクセル描画
 
 `canvas2d(framebuffer, width, height)` は、配列の各要素を24-bit RGBの1ピクセルとして Scratch の Pen 拡張で描画します。`canvas2d.render(...)` と `renderCanvas2D(...)` も同じ動作です。

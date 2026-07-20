@@ -110,13 +110,15 @@ Canvas 2D プロジェクトでは、Scratchの1リスト200,000要素上限を�
 
 ### v0.1（この実装）
 
-- 宣言、代入、算術・論理・比較、条件、主要ループ、switch
+- 宣言、代入、算術・論理・比較、32-bit bitwise、条件、主要ループ、switch fall-through
 - function/call/return、break/continue wrapper
 - Math 定数と指定 Math API
 - class/new/extends/super/instanceof/property/delete
 - ローカル import/export
-- try/catch/throw、void、with
-- async function/await の非 warp 化
+- try/catch/throw、通常完了時の finally、void、with
+- optional chaining、nullish/logical assignment
+- `Array.prototype.push`
+- async function/await の非 warp 化（Promise semantics はwarning付き未対応）
 - console.log / Scratch の `say`, `wait`, `ask`
 - `canvas2d(framebuffer, width, height)` の Pen 拡張による24-bit RGBピクセル描画
 
