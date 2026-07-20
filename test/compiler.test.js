@@ -14,7 +14,7 @@ const mainTarget = result => (
   result.project.targets.find(target => !target.isStage && target.name === "main")
 );
 
-const runProject = async result => {
+const runProject = async (result, timeoutMs = 600) => {
   const vm = new ScratchVM();
   await vm.loadProject(result.sb3);
   const output = [];
@@ -22,7 +22,7 @@ const runProject = async result => {
   vm.start();
   vm.greenFlag();
   await new Promise(resolve => {
-    const timeout = setTimeout(resolve, 600);
+    const timeout = setTimeout(resolve, timeoutMs);
     vm.runtime.once("PROJECT_RUN_STOP", () => {
       clearTimeout(timeout);
       resolve();
@@ -60,6 +60,88 @@ test("valid deterministic sb3 archive with Scratch-compatible metadata", async (
   assert.ok(opcodes.has("operator_lt"));
   assert.deepEqual(first.project.targets.find(target => target.isStage).blocks, {});
   assert.ok(Object.keys(mainTarget(first).blocks).length > 0);
+});
+
+test("canvas2d renders framebuffer pixels with Pen at Scratch stage coordinates", async () => {
+  const result = await compileSource(`
+    const framebuffer = [
+      0xff0000, 0x00ff00,
+      0x0000ff, 0xffffff
+    ];
+    canvas2d(framebuffer, 2, 2);
+  `, {filename: "canvas2d.js"});
+
+  const main = mainTarget(result);
+  assert.deepEqual(result.project.extensions, ["pen"]);
+  assert.equal(main.visible, false);
+
+  const renderer = result.ir.procedures.find(procedure => (
+    procedure.name.includes("canvas2d_render")
+  ));
+  assert.ok(renderer);
+  assert.equal(renderer.warp, true);
+  assert.deepEqual(renderer.body.map(statement => statement.op), [
+    "pen_setPenSizeTo",
+    "procedures_call",
+    "data_setvariableto",
+    "data_setvariableto",
+    "control_repeat_until"
+  ]);
+  assert.equal(renderer.body[0].inputs.SIZE.value, 1);
+
+  const loopBody = renderer.body.at(-1).inputs.SUBSTACK;
+  const drawPixel = loopBody[0].inputs.SUBSTACK;
+  assert.deepEqual(drawPixel.map(statement => statement.op), [
+    "procedures_call",
+    "pen_setPenColorToColor",
+    "motion_gotoxy",
+    "pen_penDown",
+    "pen_penUp"
+  ]);
+  const goTo = drawPixel[2];
+  assert.equal(goTo.inputs.X.op, "operator_subtract");
+  assert.equal(goTo.inputs.X.inputs.NUM2.value, 240);
+  assert.equal(goTo.inputs.Y.op, "operator_subtract");
+  assert.equal(goTo.inputs.Y.inputs.NUM1.value, 180);
+
+  const colorBlock = Object.values(main.blocks).find(block => (
+    block?.opcode === "pen_setPenColorToColor"
+  ));
+  assert.ok(Object.values(main.blocks).some(block => (
+    block?.opcode === "pen_setPenSizeTo"
+  )));
+  assert.ok(!Object.values(main.blocks).some(block => (
+    block?.opcode === "pen_setPenSizeToSize"
+  )));
+  assert.equal(colorBlock.inputs.COLOR[2][0], 9);
+  assert.equal(colorBlock.inputs.COLOR[2][1], "#000000");
+
+  const {vm} = await runProject(result);
+  const target = vm.runtime.targets.find(item => !item.isStage);
+  assert.equal(target.x, -239);
+  assert.equal(target.y, 179);
+});
+
+test("canvas2d array storage crosses Scratch's 200,000-item list limit", async () => {
+  const result = await compileSource(`
+    const values = [];
+    values.length = 200001;
+    values[200000] = 42;
+    say(values[200000]);
+    canvas2d([0], 1, 1);
+  `, {filename: "canvas2d-large-array.js"});
+
+  const valuePages = result.ir.lists.filter(list => (
+    list.name.startsWith("js_array_values")
+  ));
+  const metadataPages = result.ir.lists.filter(list => (
+    list.name.startsWith("js_array_lengths")
+  ));
+  assert.ok(valuePages.length > 1);
+  assert.ok(metadataPages.length > 1);
+
+  const {output} = await runProject(result, 5000);
+  assert.deepEqual(output, ["42"]);
 });
 
 test("official Scratch VM loads and runs class, inheritance, break and continue", async () => {

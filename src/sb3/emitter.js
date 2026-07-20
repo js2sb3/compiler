@@ -39,7 +39,10 @@ const INPUT_TYPES = {
   operator_contains: {STRING1: "text", STRING2: "text"},
   operator_mod: {NUM1: "number", NUM2: "number"},
   operator_round: {NUM: "number"},
-  operator_mathop: {NUM: "number"}
+  operator_mathop: {NUM: "number"},
+  motion_gotoxy: {X: "number", Y: "number"},
+  pen_setPenColorToColor: {COLOR: "color"},
+  pen_setPenSizeTo: {SIZE: "number"}
 };
 
 const FIELD_CHOICES = {
@@ -56,14 +59,23 @@ const primitiveCode = type => {
     case "whole": return 6;
     case "integer": return 7;
     case "angle": return 8;
+    case "color": return 9;
     case "text": return 10;
     default: return 4;
   }
 };
 
+const colorPrimitiveValue = value => {
+  if (typeof value === "string" && value.startsWith("#")) return value;
+  const rgb = Number(value) >>> 0;
+  return `#${(rgb & 0xffffff).toString(16).padStart(6, "0")}`;
+};
+
 const primitive = (value, type = "number") => [
   primitiveCode(type),
-  value === null || value === undefined ? "" : value
+  type === "color"
+    ? colorPrimitiveValue(value)
+    : value === null || value === undefined ? "" : value
 ];
 
 const fieldValue = value => Array.isArray(value) ? value : [String(value)];
@@ -354,6 +366,9 @@ export class SB3Emitter {
     ];
     const positions = this.layoutProcedures(orderedProcedures);
     orderedProcedures.forEach(procedure => this.emitProcedure(procedure, positions.get(procedure)));
+    const usesPen = Object.values(this.blocks).some(block => (
+      !Array.isArray(block) && block.opcode.startsWith("pen_")
+    ));
 
     const backdropAssetId = createHash("md5").update(WHITE_BACKDROP).digest("hex");
     const mainAssetId = createHash("md5").update(MAIN_COSTUME).digest("hex");
@@ -410,7 +425,7 @@ export class SB3Emitter {
       sounds: [],
       volume: 100,
       layerOrder: 1,
-      visible: true,
+      visible: !usesPen,
       x: 0,
       y: 0,
       size: 100,
@@ -422,7 +437,7 @@ export class SB3Emitter {
       project: {
         targets: [stage, main],
         monitors: [],
-        extensions: [],
+        extensions: usesPen ? ["pen"] : [],
         meta: {
           semver: "3.0.0",
           vm: "0.1.0-js2sb3",

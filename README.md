@@ -89,4 +89,23 @@ const result = await compileSource("say(Math.sin(Math.PI / 2));");
 
 `import` は相対パスの `.js` / `.mjs` ファイルをコンパイル時に結合します。npm package、DOM、Node.js API を Scratch 上で再現するものではありません。
 
+### Canvas 2D ピクセル描画
+
+`canvas2d(framebuffer, width, height)` は、配列の各要素を24-bit RGBの1ピクセルとして Scratch の Pen 拡張で描画します。`canvas2d.render(...)` と `renderCanvas2D(...)` も同じ動作です。
+
+```js
+const framebuffer = [
+  0xff0000, 0x00ff00,
+  0x0000ff, 0xffffff
+];
+
+canvas2d(framebuffer, 2, 2);
+```
+
+Canvas の左上 `(0, 0)` は Scratch の `(-240, 180)` に変換されます。描画時は Pen の太さを1に設定し、各ピクセルについて Pen 色の設定、`go to x: y:`、`pen down`、`pen up` を実行します。Scratchのステージを超える右端・下端はクリップされます。幅と高さを省略した場合は `480`, `360` です。
+
+Canvas 2D を使うプロジェクトでは、JavaScript配列の内部ストレージを複数のScratchリストへ自動分割します。これにより、RGBバッファなどがScratchの1リスト当たり200,000要素の上限を超えても停止しません。
+
+## 詳細
+
 設計と対応方針は [docs/PLAN.md](docs/PLAN.md)、保存形式は [docs/SB3_FORMAT.md](docs/SB3_FORMAT.md) を参照してください。
