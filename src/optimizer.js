@@ -38,7 +38,8 @@ const optimizeBody = body => {
     if (
       previous?.op === "data_setvariableto" &&
       statement.op === "data_setvariableto" &&
-      previous.variable?.id === statement.variable?.id
+      previous.variable?.id === statement.variable?.id &&
+      !variableReads(statement.inputs?.VALUE).has(statement.variable?.id)
     ) {
       result.pop();
     }
