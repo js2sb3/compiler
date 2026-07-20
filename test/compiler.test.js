@@ -251,6 +251,75 @@ test("optimizer preserves a value read by the following self-assignment", async 
   assert.deepEqual(output, ["9", "13", "24"]);
 });
 
+test("optimizer simplifies reporters and lowers numeric self-updates to change by", async () => {
+  const result = await compileSource(`
+    let i = 0;
+    while (!(i > 2)) {
+      i = i + 1;
+    }
+    let flag = true;
+    say(!!flag);
+    i = i + 2;
+    i += 3;
+    i++;
+    say(i);
+    say((2 + 3) * 1);
+  `, {filename: "optimizer.js"});
+
+  const loop = result.ir.scripts[0].body.find(statement => (
+    statement.op === "control_repeat_until"
+  ));
+  assert.equal(loop.inputs.CONDITION.op, "operator_gt");
+  assert.equal(loop.inputs.SUBSTACK[0].op, "data_changevariableby");
+  assert.equal(loop.inputs.SUBSTACK[0].inputs.VALUE.value, 1);
+
+  const topLevelChanges = result.ir.scripts[0].body.filter(statement => (
+    statement.op === "data_changevariableby"
+  ));
+  assert.equal(topLevelChanges.length, 1);
+  assert.equal(topLevelChanges[0].inputs.VALUE.value, 6);
+
+  const sayStatements = result.ir.scripts[0].body.filter(statement => (
+    statement.op === "looks_say"
+  ));
+  assert.equal(sayStatements[0].inputs.MESSAGE.op, "data_variable");
+  assert.equal(sayStatements[2].inputs.MESSAGE.value, 5);
+
+  const {output} = await runProject(result);
+  assert.deepEqual(output, ["true", "9", "5"]);
+});
+
+test("optimizer reuses non-overlapping compiler temporary variables", async () => {
+  const updates = Array.from(
+    {length: 30},
+    (_, index) => `total += true ? ${index + 1} : 0;`
+  ).join("\n");
+  const source = `
+    let total = 0;
+    ${updates}
+    say(total);
+  `;
+  const unoptimized = await compileSource(source, {
+    filename: "temporary-pool.js",
+    optimize: false
+  });
+  const optimized = await compileSource(source, {
+    filename: "temporary-pool.js"
+  });
+  const unoptimizedTemps = unoptimized.ir.variables.filter(variable => (
+    variable.kind === "temp"
+  ));
+  const optimizedTemps = optimized.ir.variables.filter(variable => (
+    variable.kind === "temp"
+  ));
+
+  assert.ok(unoptimizedTemps.length >= 30);
+  assert.equal(optimizedTemps.length, 1);
+
+  const {output} = await runProject(optimized);
+  assert.deepEqual(output, ["465"]);
+});
+
 test("canonical charAt string-length loops use Scratch's length reporter", async () => {
   const result = await compileSource(`
     function stringLength(text) {
