@@ -21,6 +21,25 @@ const NUMERIC_REPORTERS = new Set([
   "operator_subtract"
 ]);
 
+// Inlining is limited to reporters whose value does not consume or mutate
+// runtime state. This keeps custom-block argument evaluation count observable.
+const STABLE_REPORTERS = new Set([
+  ...BOOLEAN_REPORTERS,
+  ...NUMERIC_REPORTERS,
+  "argument_reporter_string_number",
+  "data_itemnumoflist",
+  "data_itemoflist",
+  "data_lengthoflist",
+  "data_listcontainsitem",
+  "data_listcontents",
+  "data_variable",
+  "operator_contains",
+  "operator_join",
+  "operator_length",
+  "operator_letter_of"
+]);
+STABLE_REPORTERS.delete("operator_random");
+
 const isLiteral = expression => expression?.op === "literal";
 const isBooleanLiteral = expression => (
   isLiteral(expression) && expression.valueType === "boolean"
@@ -324,6 +343,144 @@ const optimizeProjectBodies = project => {
   }));
 };
 
+const isStableReporter = expression => {
+  if (!expression || typeof expression !== "object") return false;
+  if (isLiteral(expression)) return true;
+  if (!STABLE_REPORTERS.has(expression.op)) return false;
+  return (
+    Object.values(expression.inputs ?? {}).every(input => (
+      !Array.isArray(input) && isStableReporter(input)
+    )) &&
+    (expression.arguments ?? []).every(isStableReporter)
+  );
+};
+
+const argumentReadCounts = (expression, procedure) => {
+  const counts = new Map(procedure.params.map(param => [param.id, 0]));
+  let valid = true;
+  const visit = value => {
+    if (!value || typeof value !== "object") return;
+    if (
+      value.op === "argument_reporter_string_number" ||
+      value.op === "argument_reporter_boolean"
+    ) {
+      if (!counts.has(value.argument?.id)) {
+        valid = false;
+      } else {
+        counts.set(value.argument.id, counts.get(value.argument.id) + 1);
+      }
+    }
+    for (const input of Object.values(value.inputs ?? {})) {
+      if (!Array.isArray(input)) visit(input);
+    }
+    for (const argument of value.arguments ?? []) visit(argument);
+  };
+  visit(expression);
+  return valid ? counts : null;
+};
+
+const inlineableProcedure = procedure => {
+  if (
+    !procedure.generated ||
+    procedure.warp !== true ||
+    !procedure.returnVariable?.internal ||
+    procedure.params.some(param => param.type === "boolean") ||
+    procedure.body.length !== 1
+  ) return null;
+  const statement = procedure.body[0];
+  if (
+    statement.op !== "data_setvariableto" ||
+    statement.variable?.id !== procedure.returnVariable.id ||
+    !isStableReporter(statement.inputs?.VALUE)
+  ) return null;
+  const reads = argumentReadCounts(statement.inputs.VALUE, procedure);
+  if (!reads) return null;
+  if (procedure.params.some(param => reads.get(param.id) !== 1)) return null;
+  return statement;
+};
+
+const substituteArguments = (expression, argumentsById) => {
+  if (!expression || typeof expression !== "object") return expression;
+  if (
+    (expression.op === "argument_reporter_string_number" ||
+      expression.op === "argument_reporter_boolean") &&
+    argumentsById.has(expression.argument?.id)
+  ) {
+    return optimizeExpression(argumentsById.get(expression.argument.id));
+  }
+  const inputs = Object.fromEntries(
+    Object.entries(expression.inputs ?? {}).map(([name, input]) => [
+      name,
+      substituteArguments(input, argumentsById)
+    ])
+  );
+  return {
+    ...expression,
+    inputs,
+    ...(Array.isArray(expression.arguments)
+      ? {
+        arguments: expression.arguments.map(argument => (
+          substituteArguments(argument, argumentsById)
+        ))
+      }
+      : {})
+  };
+};
+
+const inlineTrivialProcedures = project => {
+  const candidates = new Map();
+  for (const procedure of project.procedures) {
+    const statement = inlineableProcedure(procedure);
+    if (statement) candidates.set(procedure.id, {procedure, statement});
+  }
+  if (!candidates.size) return;
+
+  const rewriteBody = body => (body ?? []).flatMap(original => {
+    const inputs = Object.fromEntries(
+      Object.entries(original.inputs ?? {}).map(([name, input]) => [
+        name,
+        Array.isArray(input) ? rewriteBody(input) : input
+      ])
+    );
+    const statement = {...original, inputs};
+    if (statement.op !== "procedures_call") return [statement];
+
+    const candidate = candidates.get(statement.procedure?.id);
+    const callArguments = statement.arguments ?? [];
+    if (
+      !candidate ||
+      candidate.procedure.params.length !== callArguments.length ||
+      !callArguments.every(isStableReporter)
+    ) return [statement];
+
+    const argumentsById = new Map(
+      candidate.procedure.params.map((param, index) => [
+        param.id,
+        callArguments[index]
+      ])
+    );
+    return [{
+      ...candidate.statement,
+      id: statement.id,
+      inputs: {
+        VALUE: substituteArguments(
+          candidate.statement.inputs.VALUE,
+          argumentsById
+        )
+      }
+    }];
+  });
+
+  project.scripts = project.scripts.map(script => ({
+    ...script,
+    body: rewriteBody(script.body)
+  }));
+  project.procedures = project.procedures.map(procedure => ({
+    ...procedure,
+    body: rewriteBody(procedure.body)
+  }));
+};
+
 const collectVariableUse = project => {
   const reads = new Set();
   const visitStatement = statement => {
@@ -535,6 +692,7 @@ const coalesceTemps = project => {
 
 export const optimizeIR = project => {
   optimizeProjectBodies(project);
+  inlineTrivialProcedures(project);
   removeDeadTemps(project);
   optimizeProjectBodies(project);
   coalesceTemps(project);

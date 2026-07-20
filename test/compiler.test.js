@@ -7,6 +7,8 @@ import {strFromU8, unzipSync} from "fflate";
 import minilog from "minilog";
 import ScratchVM from "scratch-vm";
 import {compileFile, compileSource, validateProject} from "../src/index.js";
+import {IRProject, literal} from "../src/ir.js";
+import {optimizeIR} from "../src/optimizer.js";
 
 minilog.disable();
 
@@ -287,6 +289,128 @@ test("optimizer simplifies reporters and lowers numeric self-updates to change b
 
   const {output} = await runProject(result);
   assert.deepEqual(output, ["true", "9", "5"]);
+});
+
+test("optimizer inlines stable single-reporter runtime getters", async () => {
+  const source = `
+    const values = [3, 5, 8];
+    let total = 0;
+    for (let index = 0; index < values.length; index++) {
+      total += values[index];
+    }
+    say(total);
+  `;
+  const unoptimized = await compileSource(source, {
+    filename: "inline-runtime-getters.js",
+    optimize: false
+  });
+  const optimized = await compileSource(source, {
+    filename: "inline-runtime-getters.js"
+  });
+  const getterNames = new Set([
+    "js_array_base_get",
+    "js_array_capacity_get",
+    "js_array_length_get",
+    "js_array_storage_get"
+  ]);
+  const calledProcedures = result => {
+    const calls = [];
+    const visit = statements => {
+      for (const statement of statements ?? []) {
+        if (statement.op === "procedures_call") {
+          calls.push(statement.procedure?.name);
+        }
+        for (const input of Object.values(statement.inputs ?? {})) {
+          if (Array.isArray(input)) visit(input);
+        }
+      }
+    };
+    result.ir.scripts.forEach(script => visit(script.body));
+    result.ir.procedures.forEach(procedure => visit(procedure.body));
+    return calls;
+  };
+
+  assert.ok(calledProcedures(unoptimized).some(name => getterNames.has(name)));
+  assert.ok(!calledProcedures(optimized).some(name => getterNames.has(name)));
+  const emittedCallCount = result => Object.values(mainTarget(result).blocks)
+    .filter(block => block?.opcode === "procedures_call")
+    .length;
+  assert.ok(emittedCallCount(optimized) < emittedCallCount(unoptimized));
+
+  const before = await runProject(unoptimized);
+  const after = await runProject(optimized);
+  assert.deepEqual(after.output, before.output);
+  assert.deepEqual(after.output, ["16"]);
+});
+
+test("optimizer keeps calls when inlining could change evaluation", () => {
+  const ir = new IRProject("inline-safety.js");
+  const makeHelper = (key, warp = true) => {
+    const returnVariable = ir.variable(
+      `${key}:return`,
+      `${key}_return`,
+      {internal: true, initial: ""}
+    );
+    const procedure = ir.procedure(
+      key,
+      key,
+      [{name: "value"}],
+      {generated: true, warp, returnVariable}
+    );
+    return {procedure, returnVariable};
+  };
+
+  const repeated = makeHelper("repeated");
+  const repeatedArgument = ir.argumentExpression(repeated.procedure.params[0]);
+  repeated.procedure.body = [ir.setVariable(
+    repeated.returnVariable,
+    ir.expression("operator_add", {
+      NUM1: repeatedArgument,
+      NUM2: repeatedArgument
+    })
+  )];
+
+  const volatile = makeHelper("volatile");
+  volatile.procedure.body = [ir.setVariable(
+    volatile.returnVariable,
+    ir.argumentExpression(volatile.procedure.params[0])
+  )];
+
+  const yielding = makeHelper("yielding", false);
+  yielding.procedure.body = [ir.setVariable(
+    yielding.returnVariable,
+    ir.argumentExpression(yielding.procedure.params[0])
+  )];
+
+  ir.eventScript([
+    ir.call(repeated.procedure, [literal(3)]),
+    ir.call(volatile.procedure, [
+      ir.expression("operator_random", {
+        FROM: literal(1),
+        TO: literal(10)
+      })
+    ]),
+    ir.call(yielding.procedure, [literal(4)]),
+    ir.statement("looks_say", {
+      MESSAGE: ir.variableExpression(repeated.returnVariable)
+    }),
+    ir.statement("looks_say", {
+      MESSAGE: ir.variableExpression(volatile.returnVariable)
+    }),
+    ir.statement("looks_say", {
+      MESSAGE: ir.variableExpression(yielding.returnVariable)
+    })
+  ]);
+
+  optimizeIR(ir);
+  const calls = ir.scripts[0].body
+    .filter(statement => statement.op === "procedures_call")
+    .map(statement => statement.procedure.id);
+  assert.deepEqual(calls, [
+    repeated.procedure.id,
+    volatile.procedure.id,
+    yielding.procedure.id
+  ]);
 });
 
 test("optimizer reuses non-overlapping compiler temporary variables", async () => {
